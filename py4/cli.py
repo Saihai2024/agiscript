@@ -1,0 +1,126 @@
+"""
+Python 4.0 Command-Line Interface & REPL Driver (py4.cli)
+=========================================================
+Invoked by the native C++23 `python4` / `python4.0` binary.
+Supports:
+- `python4 --version` / `-V` / `-VV`
+- `python4 -c "<code>"` (executes universal Py2 / Py3 / Py4 / AGI Script)
+- `python4 -m <module> [args...]`
+- `python4 --compile-binary <script.py> -o <output_binary>`
+- `python4 <script.py | script.py2 | script.py4 | script.agi> [args...]`
+- `python4` interactive REPL with Python 2/3/4 + AGI Script support
+"""
+
+from __future__ import annotations
+
+import builtins
+import code
+import os
+from pathlib import Path
+import runpy
+import sys
+from typing import List, Optional
+
+import py4
+
+
+class Py4InteractiveConsole(code.InteractiveConsole):
+    """Interactive REPL supporting Python 2, Python 3, Python 4.0, and AGI Script syntax."""
+
+    def runsource(self, source: str, filename: str = "<input>", symbol: str = "single") -> bool:
+        transpiled = py4.transpile_universal_source(source)
+        return super().runsource(transpiled, filename=filename, symbol=symbol)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    py4.bootstrap_python4()
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    if not args:
+        banner = (
+            f"Python {sys.version} on {sys.platform}\n"
+            "Features: Native C++23/OpenMP JIT (@jit), Free-Threading MultiCore (nogil),\n"
+            "          Universal Py2/Py3 Compatibility, Custom TLS/JA3/JA4 (py4.tls), AGI Script (.agi)"
+        )
+        console = Py4InteractiveConsole(locals={"__name__": "__main__", "py4": py4})
+        console.interact(banner=banner, exitmsg="")
+        return 0
+
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in ("-V", "--version"):
+            print("Python 4.0.0")
+            return 0
+        if arg == "-VV":
+            print(f"Python {sys.version}")
+            return 0
+        if arg in ("-B", "-u", "-E", "-s", "-S", "-O", "-OO", "-I"):
+            idx += 1
+            continue
+        if arg == "--compile-binary":
+            if idx + 1 >= len(args):
+                sys.stderr.write("python4: --compile-binary requires a script path\n")
+                return 2
+            script_path = args[idx + 1]
+            out_path = Path(script_path).with_suffix("")
+            if "-o" in args[idx + 2 :]:
+                o_idx = args.index("-o", idx + 2)
+                if o_idx + 1 < len(args):
+                    out_path = Path(args[o_idx + 1])
+            built = py4.compile_binary(script_path, out_path)
+            print(f"[Python 4.0 AOT] Compiled native ELF binary: {built}")
+            return 0
+        if arg == "-c":
+            if idx + 1 >= len(args):
+                sys.stderr.write("Argument expected for the -c option\n")
+                return 2
+            code_str = args[idx + 1]
+            sys.argv = ["-c", *args[idx + 2 :]]
+            main_mod = sys.modules["__main__"]
+            main_dict = main_mod.__dict__
+            main_dict["__file__"] = "<string>"
+            py4.exec_universal_source(code_str, "<string>", main_dict, main_dict)
+            return 0
+        if arg == "-m":
+            if idx + 1 >= len(args):
+                sys.stderr.write("Argument expected for the -m option\n")
+                return 2
+            mod_name = args[idx + 1]
+            sys.argv = [mod_name, *args[idx + 2 :]]
+            if mod_name == "pip":
+                # Preserve base CPython version_info during pip execution so PyPI wheels match cp314
+                base_vi = getattr(sys, "_base_cpython_version_info", (3, 14, 4, "final", 0))
+                py4._py4_native.install_version_identity(base_vi[0], base_vi[1], base_vi[2], "final", 0)
+            runpy.run_module(mod_name, run_name="__main__", alter_sys=True)
+            return 0
+        if arg.startswith("-"):
+            idx += 1
+            continue
+
+        # Execute script file inside sys.modules["__main__"].__dict__
+        script_file = os.path.abspath(arg)
+        script_dir = os.path.dirname(script_file)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        sys.argv = args[idx:]
+        with open(script_file, "r", encoding="utf-8") as f:
+            src = f.read()
+        main_mod = sys.modules["__main__"]
+        main_dict = main_mod.__dict__
+        main_dict["__name__"] = "__main__"
+        main_dict["__file__"] = script_file
+        main_dict["__package__"] = None
+        main_dict["__builtins__"] = builtins
+        py4.exec_universal_source(src, script_file, main_dict, main_dict)
+        return 0
+
+    return 0
+
+
+def entry_from_c() -> int:
+    return main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

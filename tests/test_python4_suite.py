@@ -1,0 +1,341 @@
+"""
+Comprehensive Verification Suite for DAXY Python 4.0 (tests/test_python4_suite.py)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+import io
+from pathlib import Path
+import platform
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from uuid import UUID
+
+import py4
+
+
+def _top_level_cpu_work(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += (i * i) ^ (i + 7)
+    return s
+
+
+class TestPython4Suite(unittest.TestCase):
+    def test_01_version_identity(self) -> None:
+        """Verify Python 4.0.0 version identity across sys and platform."""
+        self.assertEqual(sys.version_info.major, 4)
+        self.assertEqual(sys.version_info.minor, 0)
+        self.assertEqual(sys.version_info.micro, 0)
+        self.assertEqual(tuple(sys.version_info[:3]), (4, 0, 0))
+        self.assertTrue(sys.version.startswith("4.0.0"))
+        self.assertEqual(sys.hexversion, 0x040000F0)
+        self.assertEqual(platform.python_version(), "4.0.0")
+        self.assertEqual(platform.python_version_tuple(), ("4", "0", "0"))
+
+    def test_02_cpp23_jit_and_native_kernels(self) -> None:
+        """Verify @py4.jit AST-to-C++23 compiler and _py4_native C++23 OpenMP kernels."""
+
+        @py4.jit(parallel=True)
+        def count_primes_jit(limit: int) -> int:
+            count = 0
+            for n in range(2, limit + 1):
+                is_p = 1
+                i = 2
+                while i * i <= n:
+                    if n % i == 0:
+                        is_p = 0
+                        break
+                    i += 1
+                count += is_p
+            return count
+
+        # π(100000) == 9592
+        res_jit = count_primes_jit(100_000)
+        res_cpp = py4._py4_native.prime_count_cpp(100_000, 0)
+        res_sieve = py4._py4_native.prime_sieve_cpp(100_000)
+        self.assertEqual(res_jit, 9592)
+        self.assertEqual(res_cpp, 9592)
+        self.assertEqual(res_sieve, 9592)
+
+        # Mandelbrot & Monte Carlo Pi
+        m_iters = py4._py4_native.mandelbrot_cpp(200, 200, 128, 0)
+        self.assertGreater(m_iters, 500_000)
+        pi_est = py4._py4_native.monte_carlo_pi_cpp(5_000_000, 0, 42)
+        self.assertAlmostEqual(pi_est, 3.14159, places=2)
+
+        # Matrix multiplication f64
+        n = 32
+        mat_a = struct.pack(f"{n * n}d", *[float(i % 7 + 1) for i in range(n * n)])
+        mat_b = struct.pack(f"{n * n}d", *[float((i * 3) % 5 + 1) for i in range(n * n)])
+        out_bytes = py4._py4_native.matmul_f64_cpp(mat_a, mat_b, n, 4)
+        out_vals = struct.unpack(f"{n * n}d", out_bytes)
+        self.assertEqual(len(out_vals), n * n)
+        # Verify row 0 col 0 manually
+        a_row0 = [float(i % 7 + 1) for i in range(n)]
+        b_col0 = [float(((k * n) * 3) % 5 + 1) for k in range(n)]
+        expected_00 = sum(x * y for x, y in zip(a_row0, b_col0))
+        self.assertAlmostEqual(out_vals[0], expected_00, places=6)
+
+    def test_03_nogil_multicore_and_shared_memory(self) -> None:
+        """Verify true multi-core execution (nogil, parallel_map, SharedArray)."""
+        with py4.nogil() as cores:
+            self.assertGreaterEqual(cores, 1)
+            inputs = [50_000 + i * 100 for i in range(8)]
+            results = py4.parallel_map(_top_level_cpu_work, inputs, workers=4)
+            expected = [_top_level_cpu_work(x) for x in inputs]
+            self.assertEqual(results, expected)
+
+        with py4.SharedArray(16, dtype="float64") as shm_arr:
+            for i in range(16):
+                shm_arr[i] = i * 2.5
+            self.assertEqual(shm_arr[4], 10.0)
+            self.assertEqual(len(shm_arr.to_list()), 16)
+
+    def test_04_universal_python2_and_python3_compatibility(self) -> None:
+        """Verify Python 2 syntax, built-ins, dict C-API methods, and stdlib modules run seamlessly."""
+        py2_code = """
+import urllib2, urlparse, httplib, ConfigParser, cPickle, StringIO, cStringIO, Queue, SocketServer
+import cookielib, Cookie, HTMLParser, UserDict, thread, commands, md5, sha
+
+buf = StringIO.StringIO()
+print >>buf, "hello", "python2", 42L
+captured = buf.getvalue().strip()
+
+d = {"alpha": 10, "beta": 20}
+has_a = d.has_key("alpha")
+items_list = sorted(list(d.iteritems()))
+keys_list = sorted(list(d.iterkeys()))
+vals_list = sorted(list(d.itervalues()))
+
+# Octal 0755, inequality <>, backtick repr, unicode u"...", str.decode, bytes.encode
+perm = 0755
+neq = (10 <> 20)
+bt = `123`
+s_decoded = " already_str ".decode("utf-8").strip()
+b_encoded = b"raw_bytes".encode("utf-8")
+
+# except E, e and raise E, msg
+caught_msg = ""
+try:
+    raise ValueError, "legacy_py2_error"
+except ValueError, err:
+    caught_msg = str(err)
+
+# xrange, cmp, sorted(cmp=...)
+xr_sum = sum(xrange(10))
+desc = sorted([1, 5, 3, 2, 4], cmp=lambda a, b: b - a)
+
+# exec statement in dict
+ns = {}
+exec "dyn_val = 777" in ns
+"""
+        globs = py4.exec_universal_source(py2_code, "<py2_compat_test>")
+        self.assertEqual(globs["captured"], "hello python2 42")
+        self.assertTrue(globs["has_a"])
+        self.assertEqual(globs["items_list"], [("alpha", 10), ("beta", 20)])
+        self.assertEqual(globs["keys_list"], ["alpha", "beta"])
+        self.assertEqual(globs["vals_list"], [10, 20])
+        self.assertEqual(globs["perm"], 0o755)
+        self.assertTrue(globs["neq"])
+        self.assertEqual(globs["bt"], "123")
+        self.assertEqual(globs["s_decoded"], "already_str")
+        self.assertEqual(globs["b_encoded"], b"raw_bytes")
+        self.assertEqual(globs["caught_msg"], "legacy_py2_error")
+        self.assertEqual(globs["xr_sum"], 45)
+        self.assertEqual(globs["desc"], [5, 4, 3, 2, 1])
+        self.assertEqual(globs["ns"]["dyn_val"], 777)
+
+    def test_05_py2_module_import_hook(self) -> None:
+        """Verify importing a .py file containing Python 2 syntax works via import hook."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod_path = Path(tmpdir) / "legacy_py2_pkg.py"
+            mod_path.write_text(
+                'def greet(name):\n'
+                '    try:\n'
+                '        if name <> "":\n'
+                '            return "Hi " + `name` + " octal=" + str(010)\n'
+                '    except Exception, e:\n'
+                '        return str(e)\n',
+                encoding="utf-8",
+            )
+            sys.path.insert(0, tmpdir)
+            try:
+                import legacy_py2_pkg  # type: ignore[import-not-found]
+
+                self.assertEqual(legacy_py2_pkg.greet("AGI"), "Hi 'AGI' octal=8")
+            finally:
+                sys.path.remove(tmpdir)
+
+    def test_06_custom_tls_ja3_ja4_engine(self) -> None:
+        """Verify custom TLS ClientHello wire packet construction, JA3/JA4 roundtrip, and ssl.SSLContext enhancement."""
+        custom_ja3 = "771,4865-4866-4867-49195-49199,0-23-65281-10-11-35-16-5-13-51-45-43,29-23-24,0"
+        prof = py4.TLSProfile.from_ja3(custom_ja3, name="custom_test", grease=True)
+        self.assertEqual(prof.ja3_string(), custom_ja3)
+
+        # Build wire ClientHello with GREASE enabled and parse it back
+        wire_pkt = prof.build_client_hello("daxy.ai", seed=1080)
+        parsed = py4.parse_client_hello(wire_pkt)
+        self.assertEqual(parsed["sni"], "daxy.ai")
+        self.assertEqual(parsed["alpn"], ["h2", "http/1.1"])
+        self.assertTrue(parsed["has_grease"])
+        # Even with GREASE injected on the wire, parsed JA3 string & hash match custom_ja3!
+        self.assertEqual(parsed["ja3_string"], custom_ja3)
+        self.assertEqual(parsed["ja3_hash"], prof.ja3_hash())
+        self.assertTrue(parsed["ja4"].startswith("t13d"))
+
+        # Test standard library ssl.SSLContext integration
+        ctx = ssl.create_custom_context("chrome_154_yama", seed=2026)
+        ja3_info = ctx.get_ja3()  # type: ignore[attr-defined]
+        self.assertIn("chrome_154_yama", ja3_info["profile"])
+        ctx.set_extension_order([0, 16, 10, 11, 13, 43, 51])  # type: ignore[attr-defined]
+        wire2 = ctx.build_client_hello("saihai2024.github.io")  # type: ignore[attr-defined]
+        parsed2 = py4.parse_client_hello(wire2)
+        non_grease_exts = [e for e in parsed2["raw_extensions"] if not py4.tls.is_grease_value(e)]
+        self.assertEqual(non_grease_exts, [0, 16, 10, 11, 13, 43, 51])
+
+    def test_07_agi_script_features(self) -> None:
+        """Verify AGI Script syntax: agent, tool def, pipe |>, null-safe ?., and exact decimal 0.1d."""
+        agi_code = """
+agent CodeAnalyst:
+    goal = "Analyze repository performance"
+
+    tool def compute_score(self, complexity: int, coverage: float) -> float:
+        \"\"\"Calculate quality score from complexity and coverage.\"\"\"
+        return round(coverage * 100.0 - complexity * 1.5, 2)
+
+analyst = CodeAnalyst()
+schemas = analyst.tool_schemas()
+score = analyst.think("Evaluate module", action="compute_score", complexity=10, coverage=0.95)
+ledger_digest = analyst.ledger_hash()
+
+# Pipe operator |>
+piped_val = [1, 2, 3, 4, 5] |> sum |> (lambda x: x * 10)
+
+# Null-safe navigation ?.
+profile_data = {"user": {"name": "Daxy", "meta": None}}
+found_name = profile_data?.user?.name
+missing_field = profile_data?.user?.meta?.non_existent?.deep
+
+# Exact decimal literal 0.1d + 0.2d == 0.3d
+exact_eq = (0.1d + 0.2d == 0.3d)
+exact_val = 0.1d + 0.2d
+"""
+        ns = py4.exec_universal_source(agi_code, "<agi_script_test>")
+        self.assertEqual(len(ns["schemas"]), 1)
+        self.assertEqual(ns["schemas"][0]["name"], "compute_score")
+        self.assertEqual(ns["score"], 80.0)
+        self.assertEqual(len(ns["ledger_digest"]), 64)
+        self.assertEqual(ns["piped_val"], 150)
+        self.assertEqual(ns["found_name"], "Daxy")
+        self.assertIsNone(ns["missing_field"])
+        self.assertTrue(ns["exact_eq"])
+        self.assertEqual(ns["exact_val"], Decimal("0.3"))
+
+    def test_08_pain_point_remediations(self) -> None:
+        """Verify @tco, @safe_defaults, cross-process det_hash, Const, @strict_private, and JSON5."""
+        # 1. Tail Call Optimization (@tco) at 50,000 depth without RecursionError
+        @py4.tco
+        def sum_down(n: int, acc: int = 0) -> int:
+            if n <= 0:
+                return acc
+            return sum_down(n - 1, acc + n)
+
+        self.assertEqual(sum_down(50_000), 50_000 * 50_001 // 2)
+
+        # 2. Safe Mutable Defaults (@safe_defaults)
+        @py4.safe_defaults
+        def append_tag(tag: str, tags: list = []) -> list:
+            tags.append(tag)
+            return tags
+
+        self.assertEqual(append_tag("v1"), ["v1"])
+        self.assertEqual(append_tag("v2"), ["v2"])  # Not ['v1', 'v2']!
+
+        # 3. Cross-process deterministic hash regardless of PYTHONHASHSEED
+        env1 = {**subprocess.os.environ, "PYTHONHASHSEED": "1"}
+        env2 = {**subprocess.os.environ, "PYTHONHASHSEED": "99999"}
+        py4_bin = str(Path(__file__).resolve().parent.parent / "bin" / "python4.0")
+        h1 = subprocess.check_output(
+            [py4_bin, "-c", "import py4; print(py4.det_hash('daxy_weights_v4'))"],
+            env=env1,
+            text=True,
+        ).strip()
+        h2 = subprocess.check_output(
+            [py4_bin, "-c", "import py4; print(py4.det_hash('daxy_weights_v4'))"],
+            env=env2,
+            text=True,
+        ).strip()
+        self.assertEqual(h1, h2)
+
+        # 4. True Const & @strict_private
+        c = py4.Const()
+        c.MAX_CORES = 16
+        with self.assertRaises(py4.ConstError):
+            c.MAX_CORES = 32
+
+        @py4.strict_private
+        class Vault:
+            def __init__(self, secret: str) -> None:
+                self.__secret = secret
+
+            def reveal(self) -> str:
+                return self.__secret
+
+        v = Vault("top_secret_key")
+        self.assertEqual(v.reveal(), "top_secret_key")
+        with self.assertRaises(PermissionError):
+            _ = v._Vault__secret  # type: ignore[attr-defined]
+
+        # 5. JSON5 comments, trailing commas, and rich types
+        raw_json5 = """
+        {
+            // Comment line
+            "project": "python4.0",
+            "tags": ["cpp23", "nogil", "tls",], /* trailing comma */
+        }
+        """
+        parsed = py4.json_loads(raw_json5)
+        self.assertEqual(parsed["project"], "python4.0")
+        self.assertEqual(parsed["tags"], ["cpp23", "nogil", "tls"])
+
+        @dataclass
+        class BuildArtifact:
+            name: str
+            created: datetime
+            features: py4.DeterministicSet
+
+        art = BuildArtifact(
+            name="python4.0",
+            created=datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc),
+            features=py4.DeterministicSet(["jit", "nogil"]),
+        )
+        dumped = py4.json_dumps(art)
+        self.assertIn('"2026-10-23T12:00:00+00:00"', dumped)
+
+    def test_09_aot_standalone_binary_compiler(self) -> None:
+        """Verify `python4 --compile-binary` compiles a script into a standalone native ELF binary."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_file = Path(tmpdir) / "hello_py4.py"
+            bin_file = Path(tmpdir) / "hello_py4_bin"
+            src_file.write_text(
+                'import sys\n'
+                'print "Compiled binary running on Python", sys.version_info.major, "|>", ([10, 20, 30] |> sum)\n',
+                encoding="utf-8",
+            )
+            built = py4.compile_binary(src_file, bin_file)
+            self.assertTrue(built.exists())
+            out = subprocess.check_output([str(built)], text=True).strip()
+            self.assertEqual(out, "Compiled binary running on Python 4 |> 60")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
