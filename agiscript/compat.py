@@ -17,6 +17,7 @@ Python 3.x code, and Python 4.0 code run side-by-side in the same interpreter:
 
 from __future__ import annotations
 
+import _thread
 import builtins
 import collections
 import configparser
@@ -32,7 +33,6 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import io
-import os
 import pickle
 import queue
 import re
@@ -44,7 +44,6 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
-import _thread
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 

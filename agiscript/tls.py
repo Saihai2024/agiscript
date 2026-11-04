@@ -15,12 +15,11 @@ Solves Python's notorious rigid OpenSSL TLS fingerprint problem:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
-import os
 import random
 import ssl
 import struct
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # RFC 8701 GREASE Table

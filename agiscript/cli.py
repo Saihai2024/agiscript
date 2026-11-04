@@ -16,9 +16,9 @@ from __future__ import annotations
 import builtins
 import code
 import os
-from pathlib import Path
 import runpy
 import sys
+from pathlib import Path
 from typing import List, Optional
 
 import agiscript as py4

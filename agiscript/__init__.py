@@ -13,6 +13,7 @@ DAXY AGI Script Runtime Core (agiscript; legacy import name: py4)
 from __future__ import annotations
 
 import builtins
+import linecache
 import os as _os
 import platform
 import sys
@@ -91,10 +92,15 @@ def compile_universal_source(source: str, filename: str = "<py4>", mode: str = "
     needs_agi = any(tok in source for tok in ("|>", "?.", "agent ", "tool def ", "pfor "))
     if not needs_agi:
         try:
-            return compile(source, filename, mode)
+            code = compile(source, filename, mode)
+            if filename.startswith("<"):
+                linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+            return code
         except SyntaxError:
             pass
     transpiled = transpile_universal_source(source)
+    if filename.startswith("<"):
+        linecache.cache[filename] = (len(transpiled), None, transpiled.splitlines(True), filename)
     return compile(transpiled, filename, mode)
 
 
@@ -129,6 +135,9 @@ def bootstrap_python4() -> None:
     # py4 运行时(JIT/多核/TLS/AGI/Py2 兼容层)照常启用, 4.0 身份经 py4.__version__ / sys.py4_version_info 暴露。
     sys.py4_version_info = (4, 0, 0, "final", 0)  # type: ignore[attr-defined]
     sys.agi_version_info = (4, 0, 0, "final", 0)  # type: ignore[attr-defined]
+    if not hasattr(types, "CapsuleType"):
+        # Python < 3.13 hosts running with sys.version_info == (4, 0, 0): satisfy `if sys.version_info >= (3, 13): from types import CapsuleType`
+        types.CapsuleType = object  # type: ignore[attr-defined]
     if "1" in (_os.environ.get("AGI_ECOSYSTEM", ""), _os.environ.get("PYTHON4_ECOSYSTEM", "")):
         # Py2 内置注入(str.decode/dict.iteritems/basestring=(str,bytes)/替换 sorted)会让三方库
         # 的 hasattr(x,"decode")、try: unicode 等 bytes/str 判别走错分支; 生态模式默认不装, PYTHON4_PY2COMPAT=1 才装

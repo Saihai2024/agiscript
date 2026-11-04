@@ -14,15 +14,14 @@ First-class AGI Script (.agi / .py4) language syntax and runtime:
 from __future__ import annotations
 
 import builtins
-from dataclasses import dataclass, field
-from decimal import Decimal
 import functools
 import hashlib
 import inspect
-import json
 import math
 import re
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from agiscript.compat import _mask_strings_and_comments, _unmask_strings_and_comments
 

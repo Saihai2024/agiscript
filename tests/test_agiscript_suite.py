@@ -343,8 +343,9 @@ exact_val = 0.1d + 0.2d
         """Verify agiscript.brain1 load/forward/decide over a bundle, native kernel == numpy reference."""
         import json
 
-        import agiscript.brain1 as b1
         import numpy as np
+
+        import agiscript.brain1 as b1
 
         b1._dao()
         from daxy_dao.brain1.real_core import (
@@ -415,6 +416,10 @@ exact_val = 0.1d + 0.2d
         y = a.copy()
         vec_saxpy_inplace(y, b, 2.5, len(y))
         np.testing.assert_allclose(y, a + 2.5 * b, atol=1e-5)
+
+        # Non-contiguous strided views must raise ValueError instead of silently reading wrong memory
+        with self.assertRaises(ValueError):
+            vec_dot_f32(a[::2], b[::2], len(a) // 2)
 
     def test_12_native_vector_primitives(self) -> None:
         """Verify C++23/OpenMP SIMD l2_normalize, sgemm_nt, and cosine_topk primitives."""

@@ -13,15 +13,15 @@ Python 4.0 Solutions to the Top Internet Complaints Against Python (py4.fixes)
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, is_dataclass
-from datetime import date, datetime
-from decimal import Decimal
 import functools
 import inspect
 import json
-from pathlib import Path
 import re
 import sys
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, MutableSet, Optional, Tuple, TypeVar
 from uuid import UUID
 

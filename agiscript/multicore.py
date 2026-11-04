@@ -19,10 +19,9 @@ try:  # 3.14+;3.12/3.13 宿主(如从机 Ubuntu 24.04)没有,退回 fork 进程�
     from concurrent.futures import InterpreterPoolExecutor
 except ImportError:  # pragma: no cover - depends on base CPython
     InterpreterPoolExecutor = None
+import os
 from contextlib import contextmanager
 from multiprocessing import shared_memory
-import os
-import textwrap
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
 from agiscript.jit import jit

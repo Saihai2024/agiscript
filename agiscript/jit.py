@@ -88,14 +88,19 @@ def _detect_buffer_ptr_tag(obj: Any) -> str | None:
 
 
 def _extract_buffer_ptr(obj: Any, ptr_tag: str) -> Any:
-    """Extract a zero-copy ctypes pointer from a NumPy ndarray, array.array, bytearray, or writable memoryview."""
+    """Extract a zero-copy ctypes pointer from a C-contiguous NumPy ndarray, array.array, bytearray, or memoryview."""
     _, ptr_t, elem_t = _PTR_TYPES[ptr_tag]
+    flags = getattr(obj, "flags", None)
+    if flags is not None and not getattr(flags, "c_contiguous", True):
+        raise ValueError("Zero-copy @agi.jit requires a C-contiguous ndarray; call np.ascontiguousarray(arr) first")
     if hasattr(obj, "ctypes") and hasattr(obj.ctypes, "data_as"):
         return obj.ctypes.data_as(ptr_t)
     if hasattr(obj, "buffer_info"):
         addr, _ = obj.buffer_info()
         return ctypes.cast(addr, ptr_t)
     mv = memoryview(obj)
+    if not mv.c_contiguous:
+        raise ValueError("Zero-copy @agi.jit requires a C-contiguous buffer")
     buf_t = elem_t * (mv.nbytes // ctypes.sizeof(elem_t))
     return ctypes.cast(ctypes.byref(buf_t.from_buffer(mv)), ptr_t)
 

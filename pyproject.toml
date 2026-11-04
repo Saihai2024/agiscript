@@ -1,0 +1,17 @@
+[project]
+name = "agiscript"
+version = "4.0.0"
+description = "AGI Script 4.0 (Python 4.0 compatible) high-performance C++23 / OpenMP / SIMD runtime"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = [
+    "E501",  # line length handled by formatter
+    "E741",  # mathematical short variable names in kernels
+    "F722",  # C pointer type annotations such as "float32*", "float64*", "int64*", "int32*"
+]
