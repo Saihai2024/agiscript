@@ -1,7 +1,7 @@
 """
-Python 4.0 Command-Line Interface & REPL Driver (py4.cli)
-=========================================================
-Invoked by the native C++23 `python4` / `python4.0` binary.
+AGI Script Command-Line Interface & REPL Driver (agiscript.cli)
+===============================================================
+Invoked by the native C++23 `agi` binary (legacy links: `python4` / `python4.0`).
 Supports:
 - `python4 --version` / `-V` / `-VV`
 - `python4 -c "<code>"` (executes universal Py2 / Py3 / Py4 / AGI Script)
@@ -21,7 +21,7 @@ import runpy
 import sys
 from typing import List, Optional
 
-import py4
+import agiscript as py4
 
 
 class Py4InteractiveConsole(code.InteractiveConsole):
@@ -36,13 +36,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     py4.bootstrap_python4()
     args = list(sys.argv[1:] if argv is None else argv)
 
+    legacy = os.path.basename(sys.argv[0] if sys.argv else "").startswith("python4")
+    brand = "Python" if legacy else "AGI Script"
     if not args:
         banner = (
-            f"Python {sys.version} on {sys.platform}\n"
+            f"{brand} {sys.version} on {sys.platform}\n"
             "Features: Native C++23/OpenMP JIT (@jit), Free-Threading MultiCore (nogil),\n"
             "          Universal Py2/Py3 Compatibility, Custom TLS/JA3/JA4 (py4.tls), AGI Script (.agi)"
         )
-        console = Py4InteractiveConsole(locals={"__name__": "__main__", "py4": py4})
+        console = Py4InteractiveConsole(locals={"__name__": "__main__", "py4": py4, "agi": py4})
         console.interact(banner=banner, exitmsg="")
         return 0
 
@@ -50,17 +52,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     while idx < len(args):
         arg = args[idx]
         if arg in ("-V", "--version"):
-            print("Python 4.0.0")
+            print(f"{brand} 4.0.0")
             return 0
         if arg == "-VV":
-            print(f"Python {sys.version}")
+            print(f"{brand} {sys.version}")
             return 0
         if arg in ("-B", "-u", "-E", "-s", "-S", "-O", "-OO", "-I"):
             idx += 1
             continue
         if arg == "--compile-binary":
             if idx + 1 >= len(args):
-                sys.stderr.write("python4: --compile-binary requires a script path\n")
+                sys.stderr.write("agi: --compile-binary requires a script path\n")
                 return 2
             script_path = args[idx + 1]
             out_path = Path(script_path).with_suffix("")
@@ -69,7 +71,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if o_idx + 1 < len(args):
                     out_path = Path(args[o_idx + 1])
             built = py4.compile_binary(script_path, out_path)
-            print(f"[Python 4.0 AOT] Compiled native ELF binary: {built}")
+            print(f"[AGI Script AOT] Compiled native ELF binary: {built}")
             return 0
         if arg == "-c":
             if idx + 1 >= len(args):
@@ -77,6 +79,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             code_str = args[idx + 1]
             sys.argv = ["-c", *args[idx + 2 :]]
+            if "" not in sys.path:
+                sys.path.insert(0, "")
             main_mod = sys.modules["__main__"]
             main_dict = main_mod.__dict__
             main_dict["__file__"] = "<string>"
@@ -88,6 +92,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             mod_name = args[idx + 1]
             sys.argv = [mod_name, *args[idx + 2 :]]
+            if os.getcwd() not in sys.path:
+                sys.path.insert(0, os.getcwd())
             if mod_name == "pip":
                 # Preserve base CPython version_info during pip execution so PyPI wheels match cp314
                 base_vi = getattr(sys, "_base_cpython_version_info", (3, 14, 4, "final", 0))

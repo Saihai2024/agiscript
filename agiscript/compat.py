@@ -147,11 +147,13 @@ def transpile_py2_line(line: str) -> str:
     # 1. <> inequality operator -> !=
     masked = masked.replace("<>", "!=")
 
-    # 2. Legacy octal literals: 0755 -> 0o755 (not 00 or floats like 0.5)
-    masked = re.sub(r"\b0([1-7][0-7]*)\b", r"0o\1", masked)
-
-    # 3. Legacy long integer literals: 12345L or 0xFFL -> 12345 / 0xFF
+    # 2. Legacy long integer literals: 12345L or 0xFFL -> 12345 / 0xFF
+    #    (先剥 L,否则 0755L 过不了下一步的八进制改写)
     masked = re.sub(r"\b(0[xX][0-9a-fA-F]+|\d+)[lL]\b", r"\1", masked)
+
+    # 3. Legacy octal literals: 0755 -> 0o755 (not 00 or floats like 0.5)
+    # 前面是 "."/字母数字、或指数 e±(1e-05)时不是独立字面量,不能改
+    masked = re.sub(r"(?<![.\w])(?<![eE][-+])0([1-7][0-7]*)\b(?![.jJ])", r"0o\1", masked)
 
     # 4. Backtick repr: `expr` -> repr(expr)
     masked = re.sub(r"`([^`]+)`", r"repr(\1)", masked)
@@ -198,7 +200,7 @@ def _py4_cmp(a: Any, b: Any) -> int:
 
 
 def _py4_execfile(filename: str, globs: Optional[Dict[str, Any]] = None, locs: Optional[Dict[str, Any]] = None) -> None:
-    from py4 import compile_universal_source
+    from agiscript import compile_universal_source
 
     with open(filename, "r", encoding="utf-8") as f:
         src = f.read()
@@ -216,7 +218,7 @@ def _py4_execfile(filename: str, globs: Optional[Dict[str, Any]] = None, locs: O
 def install_py2_py3_builtins() -> None:
     """Install C-level dict/str/bytes methods and Python 2 built-ins."""
     try:
-        from py4 import _py4_native
+        from agiscript import _agi_native as _py4_native
 
         _py4_native.enable_builtin_py2_methods()
     except Exception:
@@ -339,7 +341,7 @@ class Py4UniversalSourceLoader(importlib.machinery.SourceFileLoader):
             except SyntaxError:
                 pass
 
-        from py4 import transpile_universal_source
+        from agiscript import transpile_universal_source
 
         transpiled = transpile_universal_source(text)
         return compile(transpiled, path, "exec", dont_inherit=True, optimize=_optimize)
@@ -348,10 +350,16 @@ class Py4UniversalSourceLoader(importlib.machinery.SourceFileLoader):
 def install_universal_import_hook() -> None:
     """Install Py4UniversalSourceLoader into sys.path_hooks for .py, .py2, .py4, .agi files."""
     extensions = [".py", ".py2", ".py4", ".agi"]
-    loader_details = (Py4UniversalSourceLoader, extensions)
+    # 必须保留 CPython 原有的扩展模块(.so)与字节码(.pyc)加载器, 只把源码加载器换成转译版;
+    # 否则 pydantic_core/torch/numpy 等所有 C 扩展都会 ModuleNotFoundError
+    from importlib._bootstrap_external import _get_supported_file_loaders
+    loader_details = [
+        (Py4UniversalSourceLoader, extensions) if loader is importlib.machinery.SourceFileLoader else (loader, sfx)
+        for loader, sfx in _get_supported_file_loaders()
+    ]
     # Replace FileFinder in sys.path_hooks with universal loader
     for idx, hook in enumerate(sys.path_hooks):
         if "FileFinder" in repr(hook):
-            sys.path_hooks[idx] = importlib.machinery.FileFinder.path_hook(loader_details)
+            sys.path_hooks[idx] = importlib.machinery.FileFinder.path_hook(*loader_details)
             break
     sys.path_importer_cache.clear()

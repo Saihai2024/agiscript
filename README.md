@@ -1,6 +1,8 @@
-# Python 4.0 (`python4` / `python4.0`)
+# AGI Script (`agi`)
 
-**Python 4.0.0** 是基于最新 CPython 3.14 内核与 C++23 / OpenMP / OpenSSL 3.5 重构重编译的下一代高性能通用及 AGI 脚本引擎：
+> 原 Python 4.0 项目已更名为 **AGI Script**:命令 `agi`,包名 `agiscript`。`python4` / `python4.0` 命令与 `import py4` 作为兼容名继续可用(行为不变,版本横幅保留 `Python 4.0.0`)。
+
+**AGI Script 4.0.0** 是基于最新 CPython 3.14 内核与 C++23 / OpenMP / OpenSSL 3.5 重构重编译的下一代高性能通用及 AGI 脚本引擎：
 
 1. **性能堪比 C++ (`py4.jit` & `_py4_native`)**：内置 AST-to-C++23 即时编译器 (`@py4.jit`)、内联 C++23 内核 (`@cpp_kernel`) 与单命令 AOT 原生 ELF 二进制编译器 (`python4 --compile-binary`)，数值计算与密集循环耗时与原生 `g++ -O3` 处于同一水平（~1.0x C++ 速度，较传统纯 Python 提速 11x ~ 107x）。
 2. **CPU 多核真并行，彻底告别 GIL (`py4.multicore`)**：结合 C++23 OpenMP 无 GIL 工作窃取线程池与 PEP 684 Per-Interpreter GIL 独立子解释器池 (`SubInterpreterPool`) + POSIX 零拷贝共享内存 (`SharedArray`)，单进程跑满全部 CPU 物理核心。
@@ -8,6 +10,9 @@
 4. **告别底层 TLS 指纹死板无法自定义 (`py4.tls` & `ssl` 增强)**：底层 C++23 ClientHello 报文构造器与解析器，支持完全自定义 Cipher Suites、TLS Extension 排列顺序、Supported Groups (Elliptic Curves)、Signature Algorithms、ALPN、RFC 8701 GREASE 注入以及按种子确定性打乱扩展顺序，内置 `chrome_154_yama`、`brainai_154`、`chrome_131`、`safari_18_ios`、`firefox_133`、`okhttp4_android` 指纹画像，并直接挂载到标准库 `ssl.SSLContext`。
 5. **原生支持 AGI Script (`.agi` / `.py4`)**：原生支持 `agent Name:`、`tool def fn():`（自动提取 JSON Schema 与思维链 SHA-256 账本）、函数式管道操作符 `|>`、空安全导航操作符 `?.` 以及精确十进制字面量 `0.1d + 0.2d == 0.3d`。
 6. **全网 Python 15 大历史痛点一站式根治 (`py4.fixes`)**：尾递归优化 `@tco`（50,000+ 层深递归零栈溢出）、`@safe_defaults`（根治 `def f(x=[])` 默认可变参数共享陷阱）、跨进程确定性哈希 `det_hash` 与有序集合 `DeterministicSet`（告别 `PYTHONHASHSEED` 引发的模型权重哈希漂移）、真常量 `Const` 与真私有封装 `@strict_private`、支持注释与尾逗号的超集 JSON5 引擎。
+7. **Brain 1.0 决策核推理 (`agiscript.brain1` + `agiscript/_brain1_core.so`)**：`b1.load("tiny" 或 bundle 目录).forward(features)` / `.decide(messages)`，融合 C++23/OpenMP/SIMD 前向内核(比 numpy 快 3~12x，与 numpy 参考对拍 atol 2e-5)，缺 so 或 `BRAIN1_NATIVE=0` 时自动回落 numpy。集群:`daxy-code/scripts/brain1-infer-node.py` + `brain1-cluster.config.cjs`(pm2 节点 18121–18122 + 从机 18131，`BRAIN1_INFER_NODES` 路由+故障切换);训练:`scripts/brain1-train-gzwin.sh`(广州 Win11 64 核)。
+8. **零拷贝数组 `@agi.jit` 与多进程安全持久化缓存 (`agiscript.jit`)**：`@agi.jit(parallel=True)` 原生支持 `float32*` / `float64*` / `int64*` / `int32*` NumPy `ndarray`、`array.array` 与 `memoryview` 零拷贝指针直通 (`__restrict`)，自动生成 `#pragma omp parallel for simd` 向量化读写与规约内核；JIT 缓存默认持久化于 `~/.cache/agiscript/jit` 并通过 `fcntl.flock` + `os.replace` 保证多 worker 并发编译安全。
+9. **C++23/OpenMP SIMD 向量检索引擎与守护进程 `comm` 保护 (`agiscript.brain1` & `agi_main.cpp`)**：内置 `agi.l2_normalize`、`agi.sgemm_nt`（4×4 寄存器分块 SIMD 矩阵乘）与 `agi.cosine_topk`（批量精确余弦 Top-K 检索）；`agi` 启动器自动通过 `prctl(PR_SET_NAME)` 将进程内核名设为 `agi-<模块或脚本名>`（支持 `AGI_COMM` 覆盖），防止长驻服务被 `earlyoom` 的 `^agi$` 规则误杀。
 
 ---
 
@@ -36,10 +41,10 @@
 ```bash
 make all
 sudo make install
-python4 --version
+agi --version
+# AGI Script 4.0.0
+python4 --version   # 兼容名
 # Python 4.0.0
-python4 -VV
-# Python 4.0.0 (DAXY Python 4.0 Native C++23/JIT, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS) [GCC 15.2.0]
 ```
 
 ## 运行测试与 C++ 性能对比基准

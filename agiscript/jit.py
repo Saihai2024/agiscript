@@ -1,34 +1,109 @@
 """
-Python 4.0 Native C++23 JIT & AOT Compiler Engine (py4.jit)
-============================================================
-Compiles Python AST functions and inline C++23 kernels directly into
--O3 -march=native -fopenmp shared libraries (.so) and standalone ELF binaries.
-Delivers true C++ execution speed (50x - 200x faster than CPython bytecode)
-while completely releasing the GIL during native execution.
+DAXY AGI Script Native C++23 JIT & AOT Compiler Engine (agiscript.jit)
+======================================================================
+Compiles Python AST functions (scalars + zero-copy NumPy/Buffer arrays) and inline
+C++23 kernels directly into -O3 -march=native -fopenmp shared libraries (.so) and
+standalone ELF binaries.
+Delivers true C++23/SIMD execution speed while releasing the GIL during native execution.
 """
 
 from __future__ import annotations
 
 import ast
 import ctypes
+import fcntl
 import functools
 import hashlib
 import inspect
 import os
 import subprocess
-import sys
 import tempfile
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-
-CACHE_DIR = Path(os.environ.get("PYTHON4_JIT_CACHE", "/tmp/py4_jit_cache"))
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-_LOADED_LIBS: Dict[str, ctypes.CDLL] = {}
+from typing import Any
 
 
-def _map_py_type_to_cpp(ann: Any) -> Tuple[str, Any]:
+def _resolve_cache_dir() -> Path:
+    env_dir = os.environ.get("AGI_JIT_CACHE") or os.environ.get("PYTHON4_JIT_CACHE")
+    if env_dir:
+        p = Path(env_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    for candidate in (Path.home() / ".cache" / "agiscript" / "jit", Path("/tmp/agi_jit_cache")):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if os.access(candidate, os.W_OK):
+                return candidate
+        except OSError:
+            continue
+    fallback = Path(tempfile.gettempdir()) / f"agi_jit_cache_{os.getuid()}"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+CACHE_DIR = _resolve_cache_dir()
+
+_LOADED_LIBS: dict[str, ctypes.CDLL] = {}
+
+_PTR_TYPES: dict[str, tuple[str, Any, Any]] = {
+    "float32*": ("float* __restrict", ctypes.POINTER(ctypes.c_float), ctypes.c_float),
+    "float*": ("float* __restrict", ctypes.POINTER(ctypes.c_float), ctypes.c_float),
+    "f32*": ("float* __restrict", ctypes.POINTER(ctypes.c_float), ctypes.c_float),
+    "float64*": ("double* __restrict", ctypes.POINTER(ctypes.c_double), ctypes.c_double),
+    "double*": ("double* __restrict", ctypes.POINTER(ctypes.c_double), ctypes.c_double),
+    "f64*": ("double* __restrict", ctypes.POINTER(ctypes.c_double), ctypes.c_double),
+    "int64*": ("long long* __restrict", ctypes.POINTER(ctypes.c_longlong), ctypes.c_longlong),
+    "long long*": ("long long* __restrict", ctypes.POINTER(ctypes.c_longlong), ctypes.c_longlong),
+    "i64*": ("long long* __restrict", ctypes.POINTER(ctypes.c_longlong), ctypes.c_longlong),
+    "int32*": ("int32_t* __restrict", ctypes.POINTER(ctypes.c_int32), ctypes.c_int32),
+    "int*": ("int32_t* __restrict", ctypes.POINTER(ctypes.c_int32), ctypes.c_int32),
+    "i32*": ("int32_t* __restrict", ctypes.POINTER(ctypes.c_int32), ctypes.c_int32),
+}
+
+
+def _detect_buffer_ptr_tag(obj: Any) -> str | None:
+    """Return canonical pointer type tag ('float32*', 'float64*', 'int64*', 'int32*') for buffer/ndarray objects."""
+    dtype = getattr(obj, "dtype", None)
+    if dtype is not None and hasattr(obj, "ctypes"):
+        dt_name = str(dtype)
+        if dt_name == "float32":
+            return "float32*"
+        if dt_name == "float64":
+            return "float64*"
+        if dt_name in ("int64", "uint64"):
+            return "int64*"
+        if dt_name in ("int32", "uint32"):
+            return "int32*"
+    typecode = getattr(obj, "typecode", None) or getattr(obj, "format", None)
+    if typecode == "f":
+        return "float32*"
+    if typecode == "d":
+        return "float64*"
+    if typecode in ("q", "l", "Q", "L"):
+        return "int64*"
+    if typecode in ("i", "I"):
+        return "int32*"
+    return None
+
+
+def _extract_buffer_ptr(obj: Any, ptr_tag: str) -> Any:
+    """Extract a zero-copy ctypes pointer from a NumPy ndarray, array.array, bytearray, or writable memoryview."""
+    _, ptr_t, elem_t = _PTR_TYPES[ptr_tag]
+    if hasattr(obj, "ctypes") and hasattr(obj.ctypes, "data_as"):
+        return obj.ctypes.data_as(ptr_t)
+    if hasattr(obj, "buffer_info"):
+        addr, _ = obj.buffer_info()
+        return ctypes.cast(addr, ptr_t)
+    mv = memoryview(obj)
+    buf_t = elem_t * (mv.nbytes // ctypes.sizeof(elem_t))
+    return ctypes.cast(ctypes.byref(buf_t.from_buffer(mv)), ptr_t)
+
+
+def _map_py_type_to_cpp(ann: Any) -> tuple[str, Any]:
+    if isinstance(ann, str) and ann in _PTR_TYPES:
+        cpp_t, ct, _ = _PTR_TYPES[ann]
+        return cpp_t, ct
     if ann in (int, "int", "long", "int64"):
         return "long long", ctypes.c_longlong
     if ann in (float, "float", "double", "float64"):
@@ -43,12 +118,12 @@ def _map_py_type_to_cpp(ann: Any) -> Tuple[str, Any]:
 
 
 class _ASTToCppTranspiler(ast.NodeVisitor):
-    """Translates a Python function AST into an optimized C++23 / OpenMP function."""
+    """Translates a Python function AST into an optimized C++23 / OpenMP SIMD function."""
 
     def __init__(
         self,
         func_name: str,
-        arg_types: Dict[str, str],
+        arg_types: dict[str, str],
         ret_type: str,
         parallel: bool = False,
     ) -> None:
@@ -56,9 +131,9 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
         self.arg_types = arg_types
         self.ret_type = ret_type
         self.parallel = parallel
-        self.local_vars: Dict[str, str] = {}
+        self.local_vars: dict[str, str] = {}
         self.indent_level = 1
-        self.lines: List[str] = []
+        self.lines: list[str] = []
         self._in_outer_loop = False
 
     def _indent(self) -> str:
@@ -73,8 +148,16 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
             return "long long"
         if isinstance(node, ast.Name):
             if node.id in self.arg_types:
-                return self.arg_types[node.id]
+                t = self.arg_types[node.id]
+                if "float*" in t or "double*" in t:
+                    return "double"
+                return t
             return self.local_vars.get(node.id, "long long")
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            arr_t = self.arg_types.get(node.value.id, "")
+            if "float*" in arr_t or "double*" in arr_t:
+                return "double"
+            return "long long"
         if isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Div):
                 return "double"
@@ -95,16 +178,15 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
                 return self.ret_type
         return "long long"
 
-    def collect_locals(self, body: List[ast.stmt]) -> None:
+    def collect_locals(self, body: list[ast.stmt]) -> None:
         for stmt in ast.walk(ast.Module(body=body, type_ignores=[])):
             if isinstance(stmt, ast.Assign):
                 val_type = self._infer_expr_type(stmt.value)
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
                         name = target.id
-                        if name not in self.arg_types:
-                            if self.local_vars.get(name) != "double":
-                                self.local_vars[name] = val_type
+                        if name not in self.arg_types and self.local_vars.get(name) != "double":
+                            self.local_vars[name] = val_type
                     elif isinstance(target, ast.Tuple):
                         for elt in target.elts:
                             if isinstance(elt, ast.Name) and elt.id not in self.arg_types:
@@ -115,14 +197,10 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
                     ann_name = ast.unparse(stmt.annotation)
                     cpp_t, _ = _map_py_type_to_cpp(ann_name)
                     self.local_vars[name] = cpp_t
-            elif isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
-                # Loop variable declared inside for header
-                pass
 
     def transpile_function(self, node: ast.FunctionDef) -> str:
         self.collect_locals(node.body)
-        # Collect loop variables so we don't duplicate them in function-top local declarations
-        loop_vars: Set[str] = set()
+        loop_vars: set[str] = set()
         for sub in ast.walk(node):
             if isinstance(sub, ast.For) and isinstance(sub.target, ast.Name):
                 loop_vars.add(sub.target.id)
@@ -143,7 +221,6 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
 
         for stmt in node.body:
             if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                # Skip docstring
                 continue
             self.visit(stmt)
 
@@ -164,6 +241,10 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
             return "0"
         if isinstance(node, ast.Name):
             return node.id
+        if isinstance(node, ast.Subscript):
+            base = self.expr(node.value)
+            idx = self.expr(node.slice)
+            return f"{base}[{idx}]"
         if isinstance(node, ast.UnaryOp):
             operand = self.expr(node.operand)
             if isinstance(node.op, ast.USub):
@@ -243,11 +324,11 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign) -> None:
         target = node.targets[0]
-        if isinstance(target, ast.Name):
-            self.lines.append(f"{self._indent()}{target.id} = {self.expr(node.value)};")
+        if isinstance(target, (ast.Name, ast.Subscript)):
+            self.lines.append(f"{self._indent()}{self.expr(target)} = {self.expr(node.value)};")
         elif isinstance(target, ast.Tuple) and isinstance(node.value, ast.Tuple):
             tmp_names = []
-            for idx, elt in enumerate( node.value.elts):
+            for idx, elt in enumerate(node.value.elts):
                 t_type = self._infer_expr_type(elt)
                 t_name = f"__tmp_swap_{idx}"
                 tmp_names.append(t_name)
@@ -257,11 +338,11 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
                     self.lines.append(f"{self._indent()}{elt.id} = {t_name};")
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if isinstance(node.target, ast.Name) and node.value is not None:
-            self.lines.append(f"{self._indent()}{node.target.id} = {self.expr(node.value)};")
+        if isinstance(node.target, (ast.Name, ast.Subscript)) and node.value is not None:
+            self.lines.append(f"{self._indent()}{self.expr(node.target)} = {self.expr(node.value)};")
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        if isinstance(node.target, ast.Name):
+        if isinstance(node.target, (ast.Name, ast.Subscript)):
             op_map = {
                 ast.Add: "+=",
                 ast.Sub: "-=",
@@ -276,7 +357,7 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
                 ast.RShift: ">>=",
             }
             cpp_op = op_map.get(type(node.op), "+=")
-            self.lines.append(f"{self._indent()}{node.target.id} {cpp_op} {self.expr(node.value)};")
+            self.lines.append(f"{self._indent()}{self.expr(node.target)} {cpp_op} {self.expr(node.value)};")
 
     def visit_For(self, node: ast.For) -> None:
         if not (
@@ -298,15 +379,20 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
 
         is_outer = not self._in_outer_loop
         if self.parallel and is_outer:
-            # Find reduction accumulators inside loop
-            reductions: List[str] = []
+            reductions: list[str] = []
+            has_while_or_break = False
             for sub in ast.walk(node):
+                if isinstance(sub, (ast.While, ast.Break)):
+                    has_while_or_break = True
                 if isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name) and isinstance(sub.op, ast.Add):
                     rvar = sub.target.id
                     if rvar in self.local_vars and rvar != var and rvar not in reductions:
                         reductions.append(rvar)
             red_clause = f" reduction(+:{','.join(reductions)})" if reductions else ""
-            self.lines.append(f"{self._indent()}#pragma omp parallel for schedule(dynamic, 512){red_clause}")
+            if has_while_or_break:
+                self.lines.append(f"{self._indent()}#pragma omp parallel for schedule(dynamic, 512){red_clause}")
+            else:
+                self.lines.append(f"{self._indent()}#pragma omp parallel for simd schedule(static){red_clause}")
 
         cmp_op = "<" if not str(step).startswith("(-") else ">"
         self.lines.append(
@@ -359,32 +445,41 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
         pass
 
 
-def compile_cpp_shared(cpp_source: str, func_name: str, arg_ctypes: List[Any], ret_ctype: Any) -> Callable[..., Any]:
-    """Compile C++23 source string to a cached .so library and bind via ctypes."""
+def compile_cpp_shared(cpp_source: str, func_name: str, arg_ctypes: list[Any], ret_ctype: Any) -> Callable[..., Any]:
+    """Compile C++23 source string to a cached .so library with multi-process flock protection and bind via ctypes."""
     digest = hashlib.sha256(cpp_source.encode("utf-8")).hexdigest()[:24]
-    so_path = CACHE_DIR / f"py4_jit_{func_name}_{digest}.so"
+    so_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}.so"
+    lock_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}.lock"
 
     if not so_path.exists():
-        cpp_path = CACHE_DIR / f"py4_jit_{func_name}_{digest}.cpp"
-        tmp_so = CACHE_DIR / f"py4_jit_{func_name}_{digest}.{os.getpid()}.so"
-        cpp_path.write_text(cpp_source, encoding="utf-8")
-        cmd = [
-            "g++",
-            "-std=c++23",
-            "-O3",
-            "-march=native",
-            "-ffast-math",
-            "-fopenmp",
-            "-shared",
-            "-fPIC",
-            str(cpp_path),
-            "-o",
-            str(tmp_so),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Python 4.0 C++23 JIT compilation failed:\n{proc.stderr}\nSource:\n{cpp_source}")
-        os.replace(tmp_so, so_path)
+        with open(lock_path, "w", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                if not so_path.exists():
+                    cpp_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}.cpp"
+                    tmp_so = CACHE_DIR / f"agi_jit_{func_name}_{digest}.{os.getpid()}.so"
+                    cpp_path.write_text(cpp_source, encoding="utf-8")
+                    cmd = [
+                        "g++",
+                        "-std=c++23",
+                        "-O3",
+                        "-march=native",
+                        "-ffast-math",
+                        "-fopenmp",
+                        "-shared",
+                        "-fPIC",
+                        str(cpp_path),
+                        "-o",
+                        str(tmp_so),
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    if proc.returncode != 0:
+                        raise RuntimeError(
+                            f"AGI Script C++23 JIT compilation failed:\n{proc.stderr}\nSource:\n{cpp_source}"
+                        )
+                    os.replace(tmp_so, so_path)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     key = str(so_path)
     lib = _LOADED_LIBS.get(key)
@@ -398,10 +493,17 @@ def compile_cpp_shared(cpp_source: str, func_name: str, arg_ctypes: List[Any], r
     return cfunc
 
 
-def jit(fn: Optional[Callable[..., Any]] = None, *, parallel: bool = False) -> Any:
+def _arg_specialization_token(arg: Any) -> Any:
+    ptr_tag = _detect_buffer_ptr_tag(arg)
+    if ptr_tag is not None:
+        return ptr_tag
+    return type(arg)
+
+
+def jit(fn: Callable[..., Any] | None = None, *, parallel: bool = False) -> Any:
     """
-    @py4.jit decorator: compiles Python functions to native C++23 machine code.
-    Supports both explicit type hints and dynamic type specialization on first call.
+    @agi.jit decorator: compiles Python functions to native C++23 machine code.
+    Supports scalars AND zero-copy NumPy / array / memoryview buffers.
     """
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -410,31 +512,45 @@ def jit(fn: Optional[Callable[..., Any]] = None, *, parallel: bool = False) -> A
         tree = ast.parse(src)
         fdef = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
 
-        # Cache compiled specializations by argument Python types
-        specializations: Dict[Tuple[type, ...], Callable[..., Any]] = {}
-        cpp_sources: Dict[Tuple[type, ...], str] = {}
+        specializations: dict[tuple[Any, ...], tuple[Callable[..., Any], list[str | None]]] = {}
+        cpp_sources: dict[tuple[Any, ...], str] = {}
 
-        def _build_specialization(runtime_types: Tuple[type, ...]) -> Callable[..., Any]:
-            arg_cpp_map: Dict[str, str] = {}
-            arg_ctypes: List[Any] = []
+        def _build_specialization(runtime_tokens: tuple[Any, ...]) -> tuple[Callable[..., Any], list[str | None]]:
+            arg_cpp_map: dict[str, str] = {}
+            arg_ctypes: list[Any] = []
+            ptr_tags: list[str | None] = []
             for idx, (param_name, param) in enumerate(sig.parameters.items()):
                 ann = param.annotation
-                if ann is inspect.Parameter.empty and idx < len(runtime_types):
-                    ann = runtime_types[idx]
+                tok = runtime_tokens[idx] if idx < len(runtime_tokens) else None
+                if isinstance(tok, str) and tok in _PTR_TYPES:
+                    ann = tok
+                    ptr_tags.append(tok)
+                elif isinstance(ann, str) and ann in _PTR_TYPES:
+                    ptr_tags.append(ann)
+                else:
+                    if ann is inspect.Parameter.empty and tok is not None:
+                        ann = tok
+                    ptr_tags.append(None)
                 cpp_t, ct = _map_py_type_to_cpp(ann)
                 arg_cpp_map[param_name] = cpp_t
                 arg_ctypes.append(ct)
 
             ret_ann = sig.return_annotation
+            has_return_val = any(isinstance(s, ast.Return) and s.value is not None for s in ast.walk(fdef))
             if ret_ann is inspect.Parameter.empty:
-                # Infer return type from Return AST nodes
-                ret_cpp = "long long"
-                ret_ct = ctypes.c_longlong
-                probe = _ASTToCppTranspiler(func.__name__, arg_cpp_map, "long long", parallel=parallel)
-                probe.collect_locals(fdef.body)
-                for sub in ast.walk(fdef):
-                    if isinstance(sub, ast.Return) and sub.value is not None:
-                        if probe._infer_expr_type(sub.value) == "double":
+                if not has_return_val:
+                    ret_cpp, ret_ct = "void", None
+                else:
+                    ret_cpp = "long long"
+                    ret_ct = ctypes.c_longlong
+                    probe = _ASTToCppTranspiler(func.__name__, arg_cpp_map, "long long", parallel=parallel)
+                    probe.collect_locals(fdef.body)
+                    for sub in ast.walk(fdef):
+                        if (
+                            isinstance(sub, ast.Return)
+                            and sub.value is not None
+                            and probe._infer_expr_type(sub.value) == "double"
+                        ):
                             ret_cpp = "double"
                             ret_ct = ctypes.c_double
                             break
@@ -443,19 +559,28 @@ def jit(fn: Optional[Callable[..., Any]] = None, *, parallel: bool = False) -> A
 
             transpiler = _ASTToCppTranspiler(func.__name__, arg_cpp_map, ret_cpp, parallel=parallel)
             cpp_code = transpiler.transpile_function(fdef)
-            cpp_sources[runtime_types] = cpp_code
-            return compile_cpp_shared(cpp_code, func.__name__, arg_ctypes, ret_ct)
+            cpp_sources[runtime_tokens] = cpp_code
+            cfunc = compile_cpp_shared(cpp_code, func.__name__, arg_ctypes, ret_ct)
+            return cfunc, ptr_tags
 
         @functools.wraps(func)
         def wrapper(*args: Any) -> Any:
-            t_key = tuple(type(a) for a in args)
-            cfunc = specializations.get(t_key)
-            if cfunc is None:
-                cfunc = _build_specialization(t_key)
-                specializations[t_key] = cfunc
+            t_key = tuple(_arg_specialization_token(a) for a in args)
+            spec_entry = specializations.get(t_key)
+            if spec_entry is None:
+                spec_entry = _build_specialization(t_key)
+                specializations[t_key] = spec_entry
+            cfunc, ptr_tags = spec_entry
+            if any(ptr_tags):
+                c_args = [
+                    _extract_buffer_ptr(a, tag) if tag is not None else a
+                    for a, tag in zip(args, ptr_tags, strict=False)
+                ]
+                return cfunc(*c_args)
             return cfunc(*args)
 
         wrapper.__py4_jit__ = True  # type: ignore[attr-defined]
+        wrapper.__agi_jit__ = True  # type: ignore[attr-defined]
         wrapper.get_cpp_source = lambda *sample_types: (  # type: ignore[attr-defined]
             cpp_sources.get(sample_types)
             or (_build_specialization(sample_types) and cpp_sources[sample_types])
@@ -470,7 +595,7 @@ def jit(fn: Optional[Callable[..., Any]] = None, *, parallel: bool = False) -> A
 def cpp_kernel(
     cpp_code: str,
     func_name: str,
-    argtypes: List[str],
+    argtypes: list[str],
     restype: str = "int64",
 ) -> Callable[..., Any]:
     """Compile an inline C++23 / OpenMP kernel string and return a callable."""
@@ -481,15 +606,14 @@ def cpp_kernel(
 
 def compile_binary(script_path: str | Path, output_path: str | Path) -> Path:
     """
-    AOT-compile a Python 4.0 / Python 2 / Python 3 / AGI script into a standalone
-    native C++23 ELF executable binary (solves the PyInstaller bloat & decompilation complaint).
+    AOT-compile an AGI Script / Python 4.0 / Python 2 / Python 3 script into a standalone
+    native C++23 ELF executable binary.
     """
     script_file = Path(script_path).resolve()
     out_file = Path(output_path).resolve()
     source_bytes = script_file.read_bytes()
-    py4_root = str(Path(__file__).resolve().parent.parent)
+    agi_root = str(Path(__file__).resolve().parent.parent)
 
-    # Encode script bytes with XOR + Base16 array inside C++23 binary so source isn't plaintext strings
     xor_key = 0xA7
     encoded_vals = ", ".join(f"0x{(b ^ xor_key):02x}" for b in source_bytes)
 
@@ -505,7 +629,7 @@ static const size_t ENC_LEN = sizeof(ENC_SCRIPT);
 static const uint8_t XOR_KEY = 0x{xor_key:02x};
 
 int main(int argc, char** argv) {{
-    setenv("PYTHONPATH", "{py4_root}", 0);
+    setenv("PYTHONPATH", "{agi_root}", 0);
     PyStatus status;
     PyConfig config;
     PyConfig_InitPythonConfig(&config);
@@ -522,13 +646,13 @@ int main(int argc, char** argv) {{
         code[i] = static_cast<char>(ENC_SCRIPT[i] ^ XOR_KEY);
     }}
 
-    PyObject* py4_mod = PyImport_ImportModule("py4");
-    if (!py4_mod) {{
+    PyObject* agi_mod = PyImport_ImportModule("agiscript");
+    if (!agi_mod) {{
         PyErr_Print();
         Py_FinalizeEx();
         return 1;
     }}
-    PyObject* run_fn = PyObject_GetAttrString(py4_mod, "exec_universal_source");
+    PyObject* run_fn = PyObject_GetAttrString(agi_mod, "exec_universal_source");
     PyObject* args = PyTuple_Pack(2, PyUnicode_FromStringAndSize(code.data(), code.size()), PyUnicode_FromString("{script_file.name}"));
     PyObject* res = PyObject_CallObject(run_fn, args);
     int rc = 0;
@@ -540,7 +664,7 @@ int main(int argc, char** argv) {{
     }}
     Py_XDECREF(args);
     Py_XDECREF(run_fn);
-    Py_DECREF(py4_mod);
+    Py_DECREF(agi_mod);
     Py_FinalizeEx();
     return rc;
 }}

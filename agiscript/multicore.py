@@ -13,14 +13,19 @@ from __future__ import annotations
 
 import ctypes
 import multiprocessing as mp
-from concurrent.futures import InterpreterPoolExecutor, ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
+
+try:  # 3.14+;3.12/3.13 宿主(如从机 Ubuntu 24.04)没有,退回 fork 进程池
+    from concurrent.futures import InterpreterPoolExecutor
+except ImportError:  # pragma: no cover - depends on base CPython
+    InterpreterPoolExecutor = None
 from contextlib import contextmanager
 from multiprocessing import shared_memory
 import os
 import textwrap
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
-from py4.jit import jit
+from agiscript.jit import jit
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -65,7 +70,10 @@ class SubInterpreterPool:
 
     def __init__(self, max_workers: Optional[int] = None) -> None:
         self.max_workers = max_workers or CPU_COUNT
-        self._executor = InterpreterPoolExecutor(max_workers=self.max_workers)
+        if InterpreterPoolExecutor is not None:
+            self._executor = InterpreterPoolExecutor(max_workers=self.max_workers)
+        else:
+            self._executor = ProcessPoolExecutor(max_workers=self.max_workers, mp_context=mp.get_context("fork"))
 
     def run_source_parallel(self, code_template: str, inputs: Sequence[Any]) -> List[Any]:
         """

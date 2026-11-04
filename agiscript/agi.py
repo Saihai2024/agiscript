@@ -24,7 +24,7 @@ import math
 import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from py4.compat import _mask_strings_and_comments, _unmask_strings_and_comments
+from agiscript.compat import _mask_strings_and_comments, _unmask_strings_and_comments
 
 
 def nullsafe_get(obj: Any, attr_or_key: str) -> Any:

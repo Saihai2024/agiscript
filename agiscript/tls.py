@@ -196,7 +196,7 @@ class TLSProfile:
         Build a wire-level TLS ClientHello record using the C++23 native engine,
         preserving exact cipher suite ordering, extension ordering, and GREASE values.
         """
-        from py4 import _py4_native
+        from agiscript import _agi_native as _py4_native
 
         rng = random.Random(seed if seed is not None else 0xDA40)
         rnd32 = bytes(rng.getrandbits(8) for _ in range(32))

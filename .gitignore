@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+bin/agi
 bin/python4
 bin/python4.0
 build/

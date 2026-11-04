@@ -4,23 +4,65 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <sys/prctl.h>
 #include <vector>
 
-#ifndef PY4_ROOT_DIR
-#define PY4_ROOT_DIR "/home/ubuntu/python4.0"
+#ifndef AGI_ROOT_DIR
+#define AGI_ROOT_DIR "/home/ubuntu/agiscript"
 #endif
 
+static void protect_daemon_comm(int argc, char** argv, const std::string& prog) {
+    // Prevent earlyoom --prefer '^(agi|...)$' from killing long-running AGI Script daemons
+    // whose default kernel comm would be bare "agi".
+    std::string target_comm;
+    const char* env_comm = std::getenv("AGI_COMM");
+    if (env_comm && env_comm[0] != '\0') {
+        target_comm = env_comm;
+    } else if (prog == "agi") {
+        std::string suffix = "runtime";
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+                std::string mod(argv[i + 1]);
+                auto dot = mod.rfind('.');
+                suffix = (dot != std::string::npos) ? mod.substr(dot + 1) : mod;
+                break;
+            }
+            if (std::strcmp(argv[i], "-c") == 0) {
+                suffix = "exec";
+                break;
+            }
+            if (argv[i][0] != '-') {
+                suffix = std::filesystem::path(argv[i]).stem().string();
+                break;
+            }
+        }
+        target_comm = "agi-" + suffix;
+    }
+    if (!target_comm.empty()) {
+        if (target_comm.size() > 15) {
+            target_comm.resize(15);
+        }
+        prctl(PR_SET_NAME, target_comm.c_str(), 0, 0, 0);
+    }
+}
+
 int main(int argc, char** argv) {
+    // Invoked through the legacy python4 / python4.0 links: keep the old version banner.
+    const std::string prog = std::filesystem::path(argv[0]).filename().string();
+    const bool legacy = prog.rfind("python4", 0) == 0;
+    const char* name = legacy ? "Python" : "AGI Script";
     // Fast-path version flags before full runtime boot
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("Python 4.0.0\n");
+            std::printf("%s 4.0.0\n", name);
             return 0;
         }
         if (std::strcmp(argv[i], "-VV") == 0) {
             std::printf(
-                "Python 4.0.0 (DAXY Python 4.0 Native C++23/JIT, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS) [GCC %d.%d.%d]\n",
+                "%s 4.0.0 (DAXY AGI Script Native C++23/JIT, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS, Brain 1.0 Inference) [GCC %d.%d.%d]\n",
+                name,
                 __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__
             );
             return 0;
@@ -31,15 +73,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Configure PYTHONPATH so py4 runtime is always importable
-    std::string py4_root = PY4_ROOT_DIR;
-    const char* env_root = std::getenv("PYTHON4_HOME");
+    protect_daemon_comm(argc, argv, prog);
+
+    // Configure PYTHONPATH so the agiscript runtime is always importable
+    std::string agi_root = AGI_ROOT_DIR;
+    const char* env_root = std::getenv("AGI_HOME");
+    if (!env_root || env_root[0] == '\0') env_root = std::getenv("PYTHON4_HOME");
     if (env_root && env_root[0] != '\0') {
-        py4_root = env_root;
+        agi_root = env_root;
     }
 
     const char* old_pypath = std::getenv("PYTHONPATH");
-    std::string new_pypath = py4_root;
+    std::string new_pypath = agi_root;
     if (old_pypath && old_pypath[0] != '\0') {
         new_pypath += ":" + std::string(old_pypath);
     }
@@ -63,18 +108,18 @@ int main(int argc, char** argv) {
     }
     PyConfig_Clear(&config);
 
-    // Bootstrap py4 runtime and pass CLI control to py4.cli:main()
-    PyObject* py4_cli = PyImport_ImportModule("py4.cli");
-    if (!py4_cli) {
+    // Bootstrap the agiscript runtime and pass CLI control to agiscript.cli:main()
+    PyObject* agi_cli = PyImport_ImportModule("agiscript.cli");
+    if (!agi_cli) {
         PyErr_Print();
         Py_FinalizeEx();
         return 1;
     }
 
-    PyObject* main_fn = PyObject_GetAttrString(py4_cli, "entry_from_c");
+    PyObject* main_fn = PyObject_GetAttrString(agi_cli, "entry_from_c");
     if (!main_fn) {
         PyErr_Print();
-        Py_DECREF(py4_cli);
+        Py_DECREF(agi_cli);
         Py_FinalizeEx();
         return 1;
     }
@@ -114,7 +159,7 @@ int main(int argc, char** argv) {
     }
 
     Py_DECREF(main_fn);
-    Py_DECREF(py4_cli);
+    Py_DECREF(agi_cli);
 
     if (Py_FinalizeEx() < 0) {
         exit_code = 120;

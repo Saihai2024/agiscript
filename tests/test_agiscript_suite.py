@@ -1,25 +1,22 @@
 """
-Comprehensive Verification Suite for DAXY Python 4.0 (tests/test_python4_suite.py)
+Comprehensive Verification Suite for DAXY AGI Script (tests/test_agiscript_suite.py)
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from decimal import Decimal
-import io
-from pathlib import Path
 import platform
 import ssl
 import struct
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
-from uuid import UUID
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
 
-import py4
+import agiscript as py4
 
 
 def _top_level_cpu_work(n: int) -> int:
@@ -118,6 +115,8 @@ vals_list = sorted(list(d.itervalues()))
 
 # Octal 0755, inequality <>, backtick repr, unicode u"...", str.decode, bytes.encode
 perm = 0755
+fracs = [0.05, 1e05, 10.0755, 1e-05, 1E+05]
+long_oct = 0755L
 neq = (10 <> 20)
 bt = `123`
 s_decoded = " already_str ".decode("utf-8").strip()
@@ -145,6 +144,8 @@ exec "dyn_val = 777" in ns
         self.assertEqual(globs["keys_list"], ["alpha", "beta"])
         self.assertEqual(globs["vals_list"], [10, 20])
         self.assertEqual(globs["perm"], 0o755)
+        self.assertEqual(globs["fracs"], [0.05, 1e05, 10.0755, 1e-05, 1e05])
+        self.assertEqual(globs["long_oct"], 0o755)
         self.assertTrue(globs["neq"])
         self.assertEqual(globs["bt"], "123")
         self.assertEqual(globs["s_decoded"], "already_str")
@@ -252,18 +253,20 @@ exact_val = 0.1d + 0.2d
         self.assertEqual(sum_down(50_000), 50_000 * 50_001 // 2)
 
         # 2. Safe Mutable Defaults (@safe_defaults)
-        @py4.safe_defaults
-        def append_tag(tag: str, tags: list = []) -> list:
-            tags.append(tag)
-            return tags
-
+        sd_ns = py4.exec_universal_source(
+            "@safe_defaults\n"
+            "def append_tag(tag: str, tags: list = []) -> list:\n"
+            "    tags.append(tag)\n"
+            "    return tags\n"
+        )
+        append_tag = sd_ns["append_tag"]
         self.assertEqual(append_tag("v1"), ["v1"])
         self.assertEqual(append_tag("v2"), ["v2"])  # Not ['v1', 'v2']!
 
         # 3. Cross-process deterministic hash regardless of PYTHONHASHSEED
         env1 = {**subprocess.os.environ, "PYTHONHASHSEED": "1"}
         env2 = {**subprocess.os.environ, "PYTHONHASHSEED": "99999"}
-        py4_bin = str(Path(__file__).resolve().parent.parent / "bin" / "python4.0")
+        py4_bin = str(Path(__file__).resolve().parent.parent / "bin" / "agi")
         h1 = subprocess.check_output(
             [py4_bin, "-c", "import py4; print(py4.det_hash('daxy_weights_v4'))"],
             env=env1,
@@ -315,7 +318,7 @@ exact_val = 0.1d + 0.2d
 
         art = BuildArtifact(
             name="python4.0",
-            created=datetime(2026, 10, 23, 12, 0, tzinfo=timezone.utc),
+            created=datetime(2026, 10, 23, 12, 0, tzinfo=UTC),
             features=py4.DeterministicSet(["jit", "nogil"]),
         )
         dumped = py4.json_dumps(art)
@@ -335,6 +338,133 @@ exact_val = 0.1d + 0.2d
             self.assertTrue(built.exists())
             out = subprocess.check_output([str(built)], text=True).strip()
             self.assertEqual(out, "Compiled binary running on Python 4 |> 60")
+
+    def test_10_brain1_primitive(self) -> None:
+        """Verify agiscript.brain1 load/forward/decide over a bundle, native kernel == numpy reference."""
+        import json
+
+        import agiscript.brain1 as b1
+        import numpy as np
+
+        b1._dao()
+        from daxy_dao.brain1.real_core import (
+            TIERS,
+            CoreSpec,
+            encode_features,
+            numpy_forward,
+            weights_digest,
+        )
+        from daxy_dao.brain1.trajectory_extractor import (
+            HISTORY_K,
+            MAX_TOKENS,
+            features_from_api_messages,
+        )
+
+        vocab = ["<S>", "OTHER", "Bash", "Edit", "END_TURN", "Grep", "Read"]
+        spec = CoreSpec(tier="tiny", n_actions=len(vocab), hist_k=HISTORY_K, **TIERS["tiny"])
+        H, H2, d_in = spec.d_hidden, spec.d_hidden // 2, HISTORY_K * spec.d_hist + 30 + 2 * spec.d_text
+        shapes = {"hist_emb": (len(vocab), spec.d_hist), "tok_emb": (spec.buckets + 1, spec.d_text), "W1": (d_in, H),
+                  "b1": (H,), "W2": (H, H), "b2": (H,), "Wa": (H, len(vocab)), "ba": (len(vocab),),
+                  "fail_act_emb": (len(vocab), 8), "Wf_z": (H, H2), "Wf_a": (8, H2), "bf1": (H2,), "wf2": (H2,),
+                  "bf2": ()}
+        rng = np.random.default_rng(7)
+        w = {k: rng.normal(0, 0.2, s).astype(np.float32) for k, s in shapes.items()}
+        w["tok_emb"][0] = 0
+        with tempfile.TemporaryDirectory() as d:
+            np.savez(Path(d) / "w.npz", **w)
+            man = {"bundleId": "agi-test", "artifactDigest": weights_digest(w), "datasetId": "ds", "temperature": 1.2,
+                   "weightsFile": "w.npz", "spec": spec.to_dict(), "actionVocab": vocab,
+                   "gateG1": {"verdict": "PASS"}, "abstain": {"threshold": 0.99, "precision": 0.9, "coverage": 0.1}}
+            (Path(d) / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+            core = b1.load(d)
+        self.assertEqual(core.bundle_id, "agi-test")
+        msgs = [{"role": "user", "content": "请读一下 src/a.py 看看"}]
+        feats = [features_from_api_messages(msgs)] * 3
+        out = core.forward(feats)
+        ref = numpy_forward(w, spec, encode_features(feats, vocab, MAX_TOKENS), 1.2)
+        self.assertEqual(out["action_probs"].shape, (3, len(vocab)))
+        np.testing.assert_allclose(out["action_probs"], ref["action_probs"], atol=2e-5)
+        dec = core.decide(msgs, cwd=tempfile.gettempdir())
+        self.assertIn(dec["action"], vocab)
+        self.assertIsNone(core.decide([]))
+        self.assertIsInstance(b1.native_enabled(), bool)
+
+    def test_11_zerocopy_array_jit_and_flock(self) -> None:
+        """Verify @agi.jit zero-copy NumPy/Buffer array kernels (SIMD reduction & in-place mutation)."""
+        import numpy as np
+
+        @py4.jit(parallel=True)
+        def vec_dot_f32(a: "float32*", b: "float32*", n: int) -> float:
+            acc = 0.0
+            for i in range(n):
+                acc += a[i] * b[i]
+            return acc
+
+        @py4.jit(parallel=True)
+        def vec_saxpy_inplace(y: "float32*", x: "float32*", alpha: float, n: int) -> None:
+            for i in range(n):
+                y[i] = y[i] + alpha * x[i]
+
+        rng = np.random.default_rng(2026)
+        a = rng.standard_normal(4096, dtype=np.float32)
+        b = rng.standard_normal(4096, dtype=np.float32)
+        got_dot = vec_dot_f32(a, b, len(a))
+        expected_dot = float(np.dot(a, b))
+        self.assertAlmostEqual(got_dot, expected_dot, places=2)
+
+        y = a.copy()
+        vec_saxpy_inplace(y, b, 2.5, len(y))
+        np.testing.assert_allclose(y, a + 2.5 * b, atol=1e-5)
+
+    def test_12_native_vector_primitives(self) -> None:
+        """Verify C++23/OpenMP SIMD l2_normalize, sgemm_nt, and cosine_topk primitives."""
+        import numpy as np
+
+        rng = np.random.default_rng(42)
+        corpus = rng.standard_normal((512, 64), dtype=np.float32)
+        queries = rng.standard_normal((4, 64), dtype=np.float32)
+
+        normed = py4.l2_normalize(corpus)
+        row_norms = np.linalg.norm(normed, axis=1)
+        np.testing.assert_allclose(row_norms, np.ones(512, dtype=np.float32), atol=1e-5)
+
+        prod = py4.sgemm_nt(queries, corpus)
+        np.testing.assert_allclose(prod, queries @ corpus.T, atol=1e-4)
+
+        scores, indices = py4.cosine_topk(queries, corpus, k=5)
+        self.assertEqual(scores.shape, (4, 5))
+        self.assertEqual(indices.shape, (4, 5))
+
+        q_norm = queries / np.linalg.norm(queries, axis=1, keepdims=True)
+        c_norm = corpus / np.linalg.norm(corpus, axis=1, keepdims=True)
+        ref_sims = q_norm @ c_norm.T
+        ref_idx = np.argsort(-ref_sims, axis=1)[:, :5]
+        ref_scores = np.take_along_axis(ref_sims, ref_idx, axis=1)
+        np.testing.assert_array_equal(indices, ref_idx)
+        np.testing.assert_allclose(scores, ref_scores, atol=1e-5)
+
+        # Single query 1D vector fast path
+        s1, i1 = py4.cosine_topk(queries[0], corpus, k=5)
+        np.testing.assert_array_equal(i1, ref_idx[0])
+        np.testing.assert_allclose(s1, ref_scores[0], atol=1e-5)
+
+    def test_13_daemon_comm_protection(self) -> None:
+        """Verify agi binary automatically sets /proc/self/comm != bare 'agi' to prevent earlyoom false kills."""
+        agi_bin = str(Path(__file__).resolve().parent.parent / "bin" / "agi")
+        comm_default = subprocess.check_output(
+            [agi_bin, "-c", "import agiscript as agi; print(agi._py4_native.get_proc_comm())"],
+            text=True,
+        ).strip()
+        self.assertEqual(comm_default, "agi-exec")
+        self.assertNotEqual(comm_default, "agi")
+
+        env_custom = {**subprocess.os.environ, "AGI_COMM": "daxy-daemon"}
+        comm_custom = subprocess.check_output(
+            [agi_bin, "-c", "import agiscript as agi; print(agi._py4_native.get_proc_comm())"],
+            env=env_custom,
+            text=True,
+        ).strip()
+        self.assertEqual(comm_custom, "daxy-daemon")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Tuple
 
-import py4
+import agiscript as py4
 
 
 def pure_python_primes(limit: int) -> int:

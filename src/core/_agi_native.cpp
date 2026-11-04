@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <sys/prctl.h>
 #include <thread>
 #include <vector>
 
@@ -649,6 +650,25 @@ static PyObject* py4_omp_max_threads(PyObject* Py_UNUSED(self), PyObject* Py_UNU
     return PyLong_FromLong(omp_get_max_threads());
 }
 
+static PyObject* py4_set_proc_comm(PyObject* Py_UNUSED(self), PyObject* args) {
+    const char* name = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &name)) {
+        return nullptr;
+    }
+    std::string comm(name);
+    if (comm.size() > 15) {
+        comm.resize(15);
+    }
+    prctl(PR_SET_NAME, comm.c_str(), 0, 0, 0);
+    return PyUnicode_FromString(comm.c_str());
+}
+
+static PyObject* py4_get_proc_comm(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(ignored)) {
+    char buf[16] = {0};
+    prctl(PR_GET_NAME, buf, 0, 0, 0);
+    return PyUnicode_FromString(buf);
+}
+
 static PyMethodDef py4_native_methods[] = {
     {"enable_builtin_py2_methods", py4_enable_builtin_py2_methods, METH_NOARGS, "Inject Py2 methods into dict, str, bytes at C level"},
     {"install_version_identity", py4_install_version_identity, METH_VARARGS, "Override sys.version_info and sys.version to Python 4.0.0"},
@@ -660,13 +680,15 @@ static PyMethodDef py4_native_methods[] = {
     {"deterministic_hash64", py4_deterministic_hash64, METH_VARARGS, "Cross-process deterministic 64-bit hash"},
     {"build_client_hello_packet", py4_build_client_hello_packet, METH_VARARGS, "Construct custom wire-level TLS ClientHello packet"},
     {"omp_max_threads", py4_omp_max_threads, METH_NOARGS, "Return OpenMP max hardware threads"},
+    {"set_proc_comm", py4_set_proc_comm, METH_VARARGS, "Set kernel process comm name (up to 15 chars)"},
+    {"get_proc_comm", py4_get_proc_comm, METH_NOARGS, "Get kernel process comm name"},
     {nullptr, nullptr, 0, nullptr}
 };
 
 static struct PyModuleDef py4_native_module = {
     PyModuleDef_HEAD_INIT,
-    "_py4_native",
-    "Python 4.0 Native C++23/OpenMP/TLS Core Extension",
+    "_agi_native",
+    "AGI Script Native C++23/OpenMP/TLS Core Extension",
     -1,
     py4_native_methods,
     nullptr,
@@ -675,6 +697,6 @@ static struct PyModuleDef py4_native_module = {
     nullptr
 };
 
-PyMODINIT_FUNC PyInit__py4_native(void) {
+PyMODINIT_FUNC PyInit__agi_native(void) {
     return PyModule_Create(&py4_native_module);
 }

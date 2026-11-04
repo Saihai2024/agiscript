@@ -111,7 +111,7 @@ def det_hash(obj: Any, seed: int = 0x20260400DA7A) -> int:
     Cross-process deterministic 64-bit hash (backed by C++23 `_py4_native.deterministic_hash64`).
     Always returns the exact same 64-bit integer across any process or `PYTHONHASHSEED`.
     """
-    from py4 import _py4_native
+    from agiscript import _agi_native as _py4_native
 
     if isinstance(obj, (str, bytes)):
         return _py4_native.deterministic_hash64(obj, seed)
