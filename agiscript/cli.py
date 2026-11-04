@@ -39,6 +39,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     legacy = os.path.basename(sys.argv[0] if sys.argv else "").startswith("python4")
     brand = "Python" if legacy else "AGI Script"
     if not args:
+        if not sys.stdin.isatty():
+            src = sys.stdin.read()
+            sys.argv = [""]
+            if "" not in sys.path:
+                sys.path.insert(0, "")
+            main_mod = sys.modules["__main__"]
+            main_dict = main_mod.__dict__
+            main_dict["__name__"] = "__main__"
+            main_dict["__file__"] = "<stdin>"
+            main_dict["__package__"] = None
+            main_dict["__builtins__"] = builtins
+            py4.exec_universal_source(src, "<stdin>", main_dict, main_dict)
+            return 0
         banner = (
             f"{brand} {sys.version} on {sys.platform}\n"
             "Features: Native C++23/OpenMP JIT (@jit), Free-Threading MultiCore (nogil),\n"
@@ -99,6 +112,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 base_vi = getattr(sys, "_base_cpython_version_info", (3, 14, 4, "final", 0))
                 py4._py4_native.install_version_identity(base_vi[0], base_vi[1], base_vi[2], "final", 0)
             runpy.run_module(mod_name, run_name="__main__", alter_sys=True)
+            return 0
+        if arg == "-":
+            src = sys.stdin.read()
+            sys.argv = ["-", *args[idx + 1 :]]
+            if "" not in sys.path:
+                sys.path.insert(0, "")
+            main_mod = sys.modules["__main__"]
+            main_dict = main_mod.__dict__
+            main_dict["__name__"] = "__main__"
+            main_dict["__file__"] = "<stdin>"
+            main_dict["__package__"] = None
+            main_dict["__builtins__"] = builtins
+            py4.exec_universal_source(src, "<stdin>", main_dict, main_dict)
             return 0
         if arg.startswith("-"):
             idx += 1

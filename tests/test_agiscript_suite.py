@@ -471,6 +471,17 @@ exact_val = 0.1d + 0.2d
         ).strip()
         self.assertEqual(comm_custom, "daxy-daemon")
 
+    def test_14_cli_stdin_heredoc_and_args(self) -> None:
+        """Verify `agi - <arg1> <arg2> <<'EOF'` reads source from stdin and passes sys.argv[1:]."""
+        agi_bin = str(Path(__file__).resolve().parent.parent / "bin" / "agi")
+        src = "import sys\nval = 10 |> (lambda x: x + 5)\nprint(sys.argv[0], sys.argv[1], val)\n"
+        out = subprocess.check_output(
+            [agi_bin, "-", '{"prompt":"hello"}'],
+            input=src,
+            text=True,
+        ).strip()
+        self.assertEqual(out, '- {"prompt":"hello"} 15')
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
