@@ -198,6 +198,46 @@ class TestAgiTorch(unittest.TestCase):
         self.assertLess(last_loss, first_loss * 0.5)
         print(f"\n[AGI-Torch] TransformerBlock(B={B},T={T},D={D}) step: {elapsed_ms:.2f} ms (loss {first_loss:.4f} -> {last_loss:.4f})")
 
+    def test_06_graph_quantum_yinyang_dao_and_evo(self) -> None:
+        rng = np.random.default_rng(2027)
+        # 1. Graph Quantum Attention equals dense causal SDPA when window >= T
+        q_np = rng.standard_normal((2, 10, 16)).astype(np.float32)
+        k_np = rng.standard_normal((2, 10, 16)).astype(np.float32)
+        v_np = rng.standard_normal((2, 10, 16)).astype(np.float32)
+        do_np = rng.standard_normal((2, 10, 16)).astype(np.float32)
+        q1, k1, v1 = at.tensor(q_np, requires_grad=True), at.tensor(k_np, requires_grad=True), at.tensor(v_np, requires_grad=True)
+        o1 = at.F.graph_quantum_attention(q1, k1, v1, window=16, global_stride=16, is_causal=True)
+        o1.backward(at.tensor(do_np))
+
+        tq, tk, tv = torch.tensor(q_np, requires_grad=True), torch.tensor(k_np, requires_grad=True), torch.tensor(v_np, requires_grad=True)
+        to = torch_F.scaled_dot_product_attention(tq, tk, tv, is_causal=True)
+        to.backward(torch.tensor(do_np))
+        self.assertLess(_max_abs_diff(o1.numpy(), to.detach().numpy()), 1e-4)
+        self.assertLess(_max_abs_diff(q1.grad.numpy(), tq.grad.numpy()), 1e-4)
+        self.assertLess(_max_abs_diff(k1.grad.numpy(), tk.grad.numpy()), 1e-4)
+        self.assertLess(_max_abs_diff(v1.grad.numpy(), tv.grad.numpy()), 1e-4)
+
+        # 2. TTLinear + YinYangDaoLayer + GraphQuantumDaoBlock + YinYangEvo convergence
+        B, T, D = 4, 32, 64
+        x = at.tensor(rng.standard_normal((B, T, D)).astype(np.float32))
+        y = at.tensor(rng.standard_normal((B, T, D)).astype(np.float32))
+        model = at.nn.Sequential(
+            at.nn.TTLinear(D, D, rank=16, seed=1),
+            at.nn.GraphQuantumDaoBlock(D, num_experts=16, top_k=4, window=8, global_stride=16, seed=2),
+        )
+        opt = at.optim.YinYangEvo(model.parameters(), lr=8e-3)
+        first_loss = 0.0
+        last_loss = 0.0
+        for step in range(20):
+            opt.zero_grad()
+            loss = at.F.mse_loss(model(x), y)
+            loss.backward()
+            opt.step()
+            if step == 0:
+                first_loss = loss.item()
+            last_loss = loss.item()
+        self.assertLess(last_loss, first_loss * 0.4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

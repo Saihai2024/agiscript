@@ -93,6 +93,7 @@ test: all
 	env -u PYTHON4_ECOSYSTEM -u AGI_ECOSYSTEM ./$(BIN_AGI) tests/test_native_aot.py
 	env -u PYTHON4_ECOSYSTEM -u AGI_ECOSYSTEM ./$(BIN_AGI) tests/test_numagi_and_containers.py
 	env -u PYTHON4_ECOSYSTEM -u AGI_ECOSYSTEM ./$(BIN_AGI) tests/test_agitorch.py
+	env -u PYTHON4_ECOSYSTEM -u AGI_ECOSYSTEM ./$(BIN_AGI) tests/test_agillm.py
 
 bench: all
 	./$(BIN_AGI) benchmarks/bench_vs_cpp.py

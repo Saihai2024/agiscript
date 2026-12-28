@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import random
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-_SO_PATH = Path(__file__).resolve().parent / "_agi_torch.so"
+_SO_PATH = Path(__file__).resolve().parent / ("_agi_torch.dll" if os.name == "nt" else "_agi_torch.so")
 _LIB: ctypes.CDLL | None = None
 _GRAD_ENABLED: bool = True
 
@@ -87,6 +88,25 @@ def _load_lib() -> ctypes.CDLL:
 
     lib.agi_nn_sgd_step.argtypes = [c_fp, c_fp, c_fp, c_i64, c_f32, c_f32, c_f32]
     lib.agi_nn_adamw_step.argtypes = [c_fp, c_fp, c_fp, c_fp, c_i64, c_f32, c_f32, c_f32, c_f32, c_f32, c_i64]
+
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
+    lib.agi_nn_gq_sdpa_fwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_i64, c_i64, c_i64, c_i32, c_i32, c_i32]
+    lib.agi_nn_gq_sdpa_bwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_i64, c_i64, c_i64, c_i32, c_i32, c_i32]
+    lib.agi_nn_yinyang_dao_fwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_i32p, c_fp, c_fp, c_i64, c_i64, c_i64, c_i64, c_f32]
+    lib.agi_nn_yinyang_dao_bwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_i32p, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_i64, c_i64, c_i64, c_i64, c_f32]
+    lib.agi_nn_yinyang_evo_step.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_i64, c_f32, c_f32, c_f32, c_f32, c_f32, c_f32, c_f32, c_i64]
+
+    lib.agi_nn_rope_fwd.argtypes = [c_fp, c_fp, c_i64, c_i64, c_i64, c_i64, c_f32]
+    lib.agi_nn_rope_bwd.argtypes = [c_fp, c_fp, c_i64, c_i64, c_i64, c_i64, c_f32]
+    lib.agi_nn_flash_sdpa_fwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_u8p, c_i64, c_i64, c_i64, c_i64, c_i64, c_i32]
+    lib.agi_nn_flash_sdpa_bwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_u8p, c_fp, c_fp, c_fp, c_i64, c_i64, c_i64, c_i64, c_i64, c_i32]
+    lib.agi_nn_l2_norm_sq.argtypes = [c_fp, c_i64]
+    lib.agi_nn_l2_norm_sq.restype = c_f32
+    lib.agi_nn_scale_inplace.argtypes = [c_fp, c_i64, c_f32]
+    lib.agi_nn_ewc_grad_acc.argtypes = [c_fp, c_fp, c_fp, c_fp, c_i64, c_f32]
+    lib.agi_nn_formula_mix_fwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_i64, c_i64, c_i64]
+    lib.agi_nn_formula_mix_bwd.argtypes = [c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_i64, c_i64, c_i64]
 
     _LIB = lib
     return lib
@@ -745,6 +765,216 @@ class F:
             out._backward_fn = _bwd
         return out
 
+    @staticmethod
+    def graph_quantum_attention(
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        window: int = 8,
+        global_stride: int = 16,
+        is_causal: bool = True,
+    ) -> Tensor:
+        """Graph Quantum light-cone sparse attention: O(T * (window + T/stride) * D)."""
+        BH, T, D = q.shape
+        lib = _load_lib()
+        req = _GRAD_ENABLED and (q.requires_grad or k.requires_grad or v.requires_grad)
+        out = Tensor((BH, T, D), requires_grad=req)
+        p_buf = Tensor((BH, T, T))
+        lib.agi_nn_gq_sdpa_fwd(
+            q._cptr(), k._cptr(), v._cptr(), out._cptr(), p_buf._cptr(),
+            BH, T, D, int(window), int(global_stride), 1 if is_causal else 0,
+        )
+        if req:
+            out._parents = (q, k, v)
+            def _bwd() -> None:
+                if out.grad is None:
+                    return
+                dq = q._ensure_grad()._cptr() if q.requires_grad else None
+                dk = k._ensure_grad()._cptr() if k.requires_grad else None
+                dv = v._ensure_grad()._cptr() if v.requires_grad else None
+                lib.agi_nn_gq_sdpa_bwd(
+                    out.grad._cptr(), q._cptr(), k._cptr(), v._cptr(), p_buf._cptr(),
+                    dq, dk, dv, BH, T, D, int(window), int(global_stride), 1 if is_causal else 0,
+                )
+            out._backward_fn = _bwd
+        return out
+
+    @staticmethod
+    def yinyang_dao(
+        x: Tensor,
+        w_yin: Tensor,
+        w_yang: Tensor,
+        v: Tensor,
+        *,
+        top_k: int = 4,
+        lambda_yin: float = 0.5,
+    ) -> Tensor:
+        """Yin-Yang Dual-Evidence Top-K Sparse DAO layer."""
+        orig_shape = x.shape
+        D = orig_shape[-1]
+        M = x.numel // D
+        E = w_yin.shape[0]
+        K = min(int(top_k), E)
+        lib = _load_lib()
+        req = _GRAD_ENABLED and (x.requires_grad or w_yin.requires_grad or w_yang.requires_grad or v.requires_grad)
+        out = Tensor(orig_shape, requires_grad=req)
+        topk_idx = (ctypes.c_int32 * (M * K))()
+        topk_y = Tensor((M, K))
+        topk_n = Tensor((M, K))
+        lib.agi_nn_yinyang_dao_fwd(
+            x._cptr(), w_yin._cptr(), w_yang._cptr(), v._cptr(), out._cptr(),
+            topk_idx, topk_y._cptr(), topk_n._cptr(), M, D, E, K, float(lambda_yin),
+        )
+        if req:
+            out._parents = (x, w_yin, w_yang, v)
+            def _bwd() -> None:
+                if out.grad is None:
+                    return
+                dx = x._ensure_grad()._cptr() if x.requires_grad else None
+                dwy = w_yin._ensure_grad()._cptr() if w_yin.requires_grad else None
+                dwn = w_yang._ensure_grad()._cptr() if w_yang.requires_grad else None
+                dv = v._ensure_grad()._cptr() if v.requires_grad else None
+                lib.agi_nn_yinyang_dao_bwd(
+                    out.grad._cptr(), x._cptr(), w_yin._cptr(), w_yang._cptr(), v._cptr(),
+                    topk_idx, topk_y._cptr(), topk_n._cptr(), dx, dwy, dwn, dv, M, D, E, K, float(lambda_yin),
+                )
+            out._backward_fn = _bwd
+        return out
+
+    @staticmethod
+    def rope(x: Tensor, *, theta: float = 10000.0) -> Tensor:
+        """Rotary Position Embedding (RoPE) on 4D tensor [B, H, T, D] (D even)."""
+        if len(x.shape) != 4:
+            raise ValueError(f"rope expects 4D [B, H, T, D], got {x.shape}")
+        B, H, T, D = x.shape
+        if D % 2 != 0:
+            raise ValueError(f"rope head dim D must be even, got {D}")
+        lib = _load_lib()
+        req = _GRAD_ENABLED and x.requires_grad
+        out = Tensor((B, H, T, D), requires_grad=req)
+        lib.agi_nn_rope_fwd(x._cptr(), out._cptr(), B, H, T, D, float(theta))
+        if req:
+            out._parents = (x,)
+            def _bwd() -> None:
+                if out.grad is not None:
+                    lib.agi_nn_rope_bwd(out.grad._cptr(), x._ensure_grad()._cptr(), B, H, T, D, float(theta))
+            out._backward_fn = _bwd
+        return out
+
+    @staticmethod
+    def flash_sdpa(
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        mask: Any | None = None,
+        is_causal: bool = True,
+    ) -> Tensor:
+        """Online-Softmax O(T)-memory Flash-SDPA with GQA and optional [T, T] uint8 sparse mask.
+        q: [B, Hq, T, D], k, v: [B, Hkv, T, D] where Hq % Hkv == 0.
+        """
+        if len(q.shape) != 4 or len(k.shape) != 4 or len(v.shape) != 4:
+            raise ValueError(f"flash_sdpa expects 4D [B, H, T, D], got q={q.shape}, k={k.shape}, v={v.shape}")
+        B, Hq, T, D = q.shape
+        Bk, Hkv, Tk, Dk = k.shape
+        if (B, T, D) != (Bk, Tk, Dk) or k.shape != v.shape:
+            raise ValueError(f"flash_sdpa shape mismatch: q={q.shape}, k={k.shape}, v={v.shape}")
+        if Hq % Hkv != 0:
+            raise ValueError(f"flash_sdpa requires Hq % Hkv == 0, got Hq={Hq}, Hkv={Hkv}")
+        mask_buf = None
+        mask_ptr = None
+        if mask is not None:
+            import numpy as np
+            m_arr = np.ascontiguousarray(mask, dtype=np.uint8)
+            if m_arr.shape != (T, T):
+                raise ValueError(f"flash_sdpa mask must have shape ({T}, {T}), got {m_arr.shape}")
+            mask_buf = m_arr
+            mask_ptr = m_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        lib = _load_lib()
+        req = _GRAD_ENABLED and (q.requires_grad or k.requires_grad or v.requires_grad)
+        out = Tensor((B, Hq, T, D), requires_grad=req)
+        lse = Tensor((B, Hq, T))
+        lib.agi_nn_flash_sdpa_fwd(
+            q._cptr(), k._cptr(), v._cptr(), out._cptr(), lse._cptr(), mask_ptr,
+            B, Hq, Hkv, T, D, 1 if is_causal else 0,
+        )
+        if req:
+            out._parents = (q, k, v)
+            def _bwd() -> None:
+                if out.grad is None:
+                    return
+                _keep_mask = mask_buf  # keep buffer alive
+                dq = q._ensure_grad()._cptr() if q.requires_grad else None
+                dk = k._ensure_grad()._cptr() if k.requires_grad else None
+                dv = v._ensure_grad()._cptr() if v.requires_grad else None
+                lib.agi_nn_flash_sdpa_bwd(
+                    out.grad._cptr(), q._cptr(), k._cptr(), v._cptr(), out._cptr(), lse._cptr(), mask_ptr,
+                    dq, dk, dv, B, Hq, Hkv, T, D, 1 if is_causal else 0,
+                )
+            out._backward_fn = _bwd
+        return out
+
+
+    @staticmethod
+    def formula_mix(
+        x: Tensor,
+        alpha: Tensor,
+        beta: Tensor,
+        omega: Tensor,
+        phi: Tensor,
+        mix_w: Tensor,
+    ) -> Tensor:
+        """High-dim analytic formula operator: O(K*D) parameters instead of O(D^2) dense matrix."""
+        orig_shape = x.shape
+        D = orig_shape[-1]
+        M = x.numel // D
+        K = mix_w.shape[0]
+        lib = _load_lib()
+        req = _GRAD_ENABLED and (
+            x.requires_grad or alpha.requires_grad or beta.requires_grad
+            or omega.requires_grad or phi.requires_grad or mix_w.requires_grad
+        )
+        out = Tensor(orig_shape, requires_grad=req)
+        lib.agi_nn_formula_mix_fwd(
+            x._cptr(), alpha._cptr(), beta._cptr(), omega._cptr(), phi._cptr(), mix_w._cptr(),
+            out._cptr(), M, D, K,
+        )
+        if req:
+            out._parents = (x, alpha, beta, omega, phi, mix_w)
+            def _bwd() -> None:
+                if out.grad is None:
+                    return
+                dx = x._ensure_grad()._cptr() if x.requires_grad else None
+                da = alpha._ensure_grad()._cptr() if alpha.requires_grad else None
+                db = beta._ensure_grad()._cptr() if beta.requires_grad else None
+                dw = omega._ensure_grad()._cptr() if omega.requires_grad else None
+                dp = phi._ensure_grad()._cptr() if phi.requires_grad else None
+                dm = mix_w._ensure_grad()._cptr() if mix_w.requires_grad else None
+                lib.agi_nn_formula_mix_bwd(
+                    out.grad._cptr(), x._cptr(), alpha._cptr(), beta._cptr(), omega._cptr(), phi._cptr(), mix_w._cptr(),
+                    dx, da, db, dw, dp, dm, M, D, K,
+                )
+            out._backward_fn = _bwd
+        return out
+
+
+def clip_grad_norm_(params: Iterable[Parameter], max_norm: float) -> float:
+    """Clip global L2 gradient norm in-place using C++23 SIMD kernels."""
+    plist = [p for p in params if p.grad is not None]
+    if not plist:
+        return 0.0
+    lib = _load_lib()
+    total_sq = 0.0
+    for p in plist:
+        total_sq += float(lib.agi_nn_l2_norm_sq(p.grad._cptr(), p.numel))
+    total_norm = math.sqrt(total_sq)
+    if max_norm > 0.0 and total_norm > max_norm:
+        scale = float(max_norm / (total_norm + 1e-6))
+        for p in plist:
+            lib.agi_nn_scale_inplace(p.grad._cptr(), p.numel, scale)
+    return total_norm
+
 
 # ============================================================================
 # nn.Module Hierarchy
@@ -858,6 +1088,83 @@ class Embedding(Module):
         return F.embedding(indices, self.weight, out_shape_prefix=out_shape_prefix)
 
 
+class TTLinear(Module):
+    """Tensor-Train / Low-Rank MPO Linear layer: O((In + Out) * rank) instead of O(In * Out)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 32,
+        bias: bool = True,
+        *,
+        seed: int | None = None,
+    ) -> None:
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = min(rank, in_features, out_features)
+        s = seed if seed is not None else 42
+        self.down = Linear(in_features, self.rank, bias=False, seed=s)
+        self.up = Linear(self.rank, out_features, bias=bias, seed=s + 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.up(self.down(x))
+
+
+class FormulaOperator(Module):
+    """Analytic Formula Operator: O((4 + K) * D) parameters replacing O(D^2) dense enumeration."""
+
+    def __init__(self, dim: int, num_hops: int = 8, *, seed: int | None = None) -> None:
+        self.dim = dim
+        self.num_hops = max(2, int(num_hops))
+        s = seed if seed is not None else 42
+        lib = _load_lib()
+        self.alpha = Parameter((dim,))
+        self.beta = Parameter((dim,))
+        self.omega = Parameter((dim,))
+        self.phi = Parameter((dim,))
+        self.mix_w = Parameter((self.num_hops, dim))
+        lib.agi_nn_fill(self.alpha._cptr(), dim, 0.5)
+        lib.agi_nn_copy(randn(dim, std=0.25, seed=s)._cptr(), self.beta._cptr(), dim)
+        lib.agi_nn_copy(randn(dim, std=1.0, seed=s + 1)._cptr(), self.omega._cptr(), dim)
+        lib.agi_nn_copy(randn(dim, std=0.5, seed=s + 2)._cptr(), self.phi._cptr(), dim)
+        w_init = randn(self.num_hops, dim, std=math.sqrt(1.0 / self.num_hops), seed=s + 3)
+        lib.agi_nn_copy(w_init._cptr(), self.mix_w._cptr(), self.mix_w.numel)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.formula_mix(x, self.alpha, self.beta, self.omega, self.phi, self.mix_w)
+
+
+class YinYangDaoLayer(Module):
+    """Yin-Yang Dual-Evidence Top-K Sparse DAO Layer (C++23/AVX-512)."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_experts: int = 16,
+        top_k: int = 4,
+        lambda_yin: float = 0.5,
+        *,
+        seed: int | None = None,
+    ) -> None:
+        self.dim = dim
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.lambda_yin = lambda_yin
+        s = seed if seed is not None else 42
+        std = math.sqrt(1.0 / dim)
+        lib = _load_lib()
+        self.w_yin = Parameter((num_experts, dim))
+        self.w_yang = Parameter((num_experts, dim))
+        self.v = Parameter((num_experts, dim))
+        lib.agi_nn_copy(randn(num_experts, dim, std=std, seed=s)._cptr(), self.w_yin._cptr(), self.w_yin.numel)
+        lib.agi_nn_copy(randn(num_experts, dim, std=std, seed=s + 1)._cptr(), self.w_yang._cptr(), self.w_yang.numel)
+        lib.agi_nn_copy(randn(num_experts, dim, std=std * 0.5, seed=s + 2)._cptr(), self.v._cptr(), self.v.numel)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.yinyang_dao(x, self.w_yin, self.w_yang, self.v, top_k=self.top_k, lambda_yin=self.lambda_yin)
+
+
 class TransformerBlock(Module):
     """Pre-LN Transformer block (RMSNorm + Causal Self-Attention + GELU FFN)."""
 
@@ -884,6 +1191,44 @@ class TransformerBlock(Module):
         x = x + self.wo(attn)
         h2 = self.norm2(x)
         x = x + self.w2(F.gelu(self.w1(h2)))
+        return x
+
+
+class GraphQuantumDaoBlock(Module):
+    """AGI-Native Block: RMSNorm + Graph Quantum Light-Cone Attention + Yin-Yang Top-K DAO."""
+
+    def __init__(
+        self,
+        dim: int,
+        *,
+        num_experts: int = 16,
+        top_k: int = 4,
+        window: int = 8,
+        global_stride: int = 16,
+        is_causal: bool = True,
+        seed: int | None = None,
+    ) -> None:
+        self.dim = dim
+        self.window = window
+        self.global_stride = global_stride
+        self.is_causal = is_causal
+        s = seed if seed is not None else 42
+        self.norm1 = RMSNorm(dim)
+        self.wq = Linear(dim, dim, bias=False, seed=s)
+        self.wk = Linear(dim, dim, bias=False, seed=s + 1)
+        self.wv = Linear(dim, dim, bias=False, seed=s + 2)
+        self.wo = Linear(dim, dim, bias=False, seed=s + 3)
+        self.norm2 = RMSNorm(dim)
+        self.dao = YinYangDaoLayer(dim, num_experts=num_experts, top_k=top_k, seed=s + 4)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = self.norm1(x)
+        attn = F.graph_quantum_attention(
+            self.wq(h), self.wk(h), self.wv(h),
+            window=self.window, global_stride=self.global_stride, is_causal=self.is_causal,
+        )
+        x = x + self.wo(attn)
+        x = self.dao(self.norm2(x))
         return x
 
 
@@ -949,11 +1294,57 @@ class AdamW:
             )
 
 
+class YinYangEvo:
+    """Yin-Yang Self-Evolving Optimizer: Yang directional boost + Yin oscillation damping."""
+
+    def __init__(
+        self,
+        params: Iterable[Parameter],
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        yang_boost: float = 1.08,
+        yin_damp: float = 0.85,
+    ) -> None:
+        self.params = list(params)
+        self.lr = float(lr)
+        self.beta1 = float(betas[0])
+        self.beta2 = float(betas[1])
+        self.eps = float(eps)
+        self.weight_decay = float(weight_decay)
+        self.yang_boost = float(yang_boost)
+        self.yin_damp = float(yin_damp)
+        self._step = 0
+        self._m = [Tensor(p.shape) for p in self.params]
+        self._v = [Tensor(p.shape) for p in self.params]
+        self._gain = [ones(p.shape) for p in self.params]
+
+    def zero_grad(self) -> None:
+        for p in self.params:
+            p.zero_grad()
+
+    def step(self) -> None:
+        self._step += 1
+        lib = _load_lib()
+        for p, m, v, g in zip(self.params, self._m, self._v, self._gain):
+            if p.grad is None:
+                continue
+            lib.agi_nn_yinyang_evo_step(
+                p._cptr(), p.grad._cptr(), m._cptr(), v._cptr(), g._cptr(),
+                p.numel, self.lr, self.beta1, self.beta2, self.eps,
+                self.weight_decay, self.yang_boost, self.yin_damp, self._step,
+            )
+
+
 # Namespace aliases matching PyTorch ergonomics
 class nn:
     Module = Module
     Sequential = Sequential
     Linear = Linear
+    TTLinear = TTLinear
+    FormulaOperator = FormulaOperator
+    YinYangDaoLayer = YinYangDaoLayer
     ReLU = ReLU
     GELU = GELU
     SiLU = SiLU
@@ -961,12 +1352,14 @@ class nn:
     RMSNorm = RMSNorm
     Embedding = Embedding
     TransformerBlock = TransformerBlock
+    GraphQuantumDaoBlock = GraphQuantumDaoBlock
     Parameter = Parameter
 
 
 class optim:
     SGD = SGD
     AdamW = AdamW
+    YinYangEvo = YinYangEvo
 
 
 __all__ = [

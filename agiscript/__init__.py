@@ -86,6 +86,18 @@ _LAZY_SUBMODULES: dict[str, tuple[str, ...]] = {
         "F",
         "nn",
         "optim",
+        "clip_grad_norm_",
+    ),
+    "agillm": (
+        "QuantumDAOLMConfig",
+        "GraphQuantumSparseMask",
+        "QuantumAttention",
+        "RecursiveFormulaLayer",
+        "QuantumDAOTransformerBlock",
+        "QuantumDAOLM",
+        "QAOACurriculumWeighter",
+        "SleepEWCConsolidator",
+        "LLMTrainer",
     ),
     "multicore": (
         "CPU_COUNT",
