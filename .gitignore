@@ -6,6 +6,7 @@ __pycache__/
 *.lib
 *.exp
 bin/agi
+bin/agi-run
 bin/python4
 bin/python4.0
 bin/python5

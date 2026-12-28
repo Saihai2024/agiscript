@@ -80,20 +80,26 @@ def main(argv: Optional[List[str]] = None) -> int:
             os.environ["AGI_QLEAP"] = "1"
             idx += 1
             continue
-        if arg == "--compile-binary":
+        if arg in ("--compile-binary", "--compile-native", "--strict-native"):
             from pathlib import Path
 
             if idx + 1 >= len(args):
-                sys.stderr.write("agi: --compile-binary requires a script path\n")
+                sys.stderr.write(f"agi: {arg} requires a script path\n")
                 return 2
             script_path = args[idx + 1]
-            out_path = Path(script_path).with_suffix("")
+            src_p = Path(script_path)
+            out_path = src_p.with_suffix("") if src_p.suffix else Path(f"{script_path}.bin")
             if "-o" in args[idx + 2 :]:
                 o_idx = args.index("-o", idx + 2)
                 if o_idx + 1 < len(args):
                     out_path = Path(args[o_idx + 1])
-            built = py4.compile_binary(script_path, out_path)
-            print(f"[AGI Script AOT] Compiled native ELF binary: {built}")
+            if arg == "--compile-binary":
+                built = py4.compile_binary(script_path, out_path)
+                print(f"[AGI Script AOT] Compiled hybrid ELF binary: {built}")
+            else:
+                aot_mode = "pure" if arg == "--strict-native" else "auto"
+                built, actual_mode = py4.compile_native(script_path, out_path, mode=aot_mode)
+                print(f"[AGI Script AOT:{actual_mode}] Compiled ELF binary: {built}")
             return 0
         if arg == "-c":
             if idx + 1 >= len(args):
@@ -137,6 +143,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             main_dict["__builtins__"] = builtins
             py4.exec_universal_source(src, "<stdin>", main_dict, main_dict)
             return 0
+        if arg in ("--sandbox", "--bench", "--x64", "--vm", "--info") or arg.startswith(("--sandbox=", "--bench=")):
+            sys.stderr.write(f"agi: {arg} is only valid when executing a .agib binary via agi-run\n")
+            return 2
         if arg.startswith("-"):
             idx += 1
             continue

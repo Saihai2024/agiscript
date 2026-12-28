@@ -7,6 +7,7 @@
 #include <fstream>
 #include <string>
 #include <sys/prctl.h>
+#include <unistd.h>
 #include <vector>
 
 #ifndef AGI_ROOT_DIR
@@ -56,12 +57,12 @@ int main(int argc, char** argv) {
     // Fast-path version flags before full runtime boot
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("%s 5.0.0\n", name);
+            std::printf("%s 5.1.0\n", name);
             return 0;
         }
         if (std::strcmp(argv[i], "-VV") == 0) {
             std::printf(
-                "%s 5.0.0 (DAXY AGI Script Native C++23/JIT, Loop-Leap, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS, Brain 1.0 Inference) [GCC %d.%d.%d]\n",
+                "%s 5.1.0 (DAXY AGI Script Native C++23/JIT, Loop-Leap, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS, Brain 1.0 Inference) [GCC %d.%d.%d]\n",
                 name,
                 __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__
             );
@@ -75,12 +76,44 @@ int main(int argc, char** argv) {
 
     protect_daemon_comm(argc, argv, prog);
 
-    // Configure PYTHONPATH so the agiscript runtime is always importable
+    // Configure AGI root directory
     std::string agi_root = AGI_ROOT_DIR;
     const char* env_root = std::getenv("AGI_HOME");
     if (!env_root || env_root[0] == '\0') env_root = std::getenv("PYTHON4_HOME");
     if (env_root && env_root[0] != '\0') {
         agi_root = env_root;
+    }
+
+    // Fast-path: execute .agib bytecode directly via pure-native agi-run (zero libpython startup)
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "-c") == 0 || std::strcmp(argv[i], "-m") == 0 ||
+            std::strcmp(argv[i], "--compile-binary") == 0 || std::strcmp(argv[i], "--compile-native") == 0 ||
+            std::strcmp(argv[i], "--strict-native") == 0) {
+            break;
+        }
+        if (std::strcmp(argv[i], "--sandbox") == 0 || std::strcmp(argv[i], "--bench") == 0) {
+            ++i;
+            continue;
+        }
+        if (argv[i][0] != '-') {
+            std::string arg_s(argv[i]);
+            if (arg_s.size() > 5 && arg_s.compare(arg_s.size() - 5, 5, ".agib") == 0) {
+                std::string runner = agi_root + "/bin/agi-run";
+                std::error_code ec;
+                if (!std::filesystem::exists(runner, ec) || ec) {
+                    std::fprintf(stderr, "agi: pure-native runner not found: %s\n", runner.c_str());
+                    return 1;
+                }
+                std::vector<char*> exec_args;
+                exec_args.push_back(const_cast<char*>(runner.c_str()));
+                for (int j = 1; j < argc; ++j) exec_args.push_back(argv[j]);
+                exec_args.push_back(nullptr);
+                execv(runner.c_str(), exec_args.data());
+                std::perror("agi: failed to exec agi-run");
+                return 1;
+            }
+            break;
+        }
     }
 
     const char* old_pypath = std::getenv("PYTHONPATH");

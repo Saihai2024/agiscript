@@ -77,6 +77,16 @@ _LAZY_SUBMODULES: dict[str, tuple[str, ...]] = {
         "tco",
     ),
     "jit": ("compile_binary", "cpp_kernel", "jit"),
+    "native_aot": ("NativeAnalysis", "analyze_script", "compile_native"),
+    "numpy_compat": ("NdArray",),
+    "agitorch": (
+        "Tensor",
+        "Parameter",
+        "no_grad",
+        "F",
+        "nn",
+        "optim",
+    ),
     "multicore": (
         "CPU_COUNT",
         "SharedArray",
