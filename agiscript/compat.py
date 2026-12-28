@@ -17,34 +17,51 @@ Python 3.x code, and Python 4.0 code run side-by-side in the same interpreter:
 
 from __future__ import annotations
 
-import _thread
 import builtins
-import collections
-import configparser
 import functools
-import hashlib
-import html.entities
-import html.parser
-import http.client
-import http.cookiejar
-import http.cookies
 import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
-import io
-import pickle
-import queue
+import os
 import re
-import reprlib
-import socketserver
-import subprocess
 import sys
 import types
-import urllib.error
-import urllib.parse
-import urllib.request
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+_SOURCE_STRING_OR_COMMENT_RE = re.compile(
+    r'''(?P<str>(?:[rRuUbBfF]{0,2})(?:"""[\s\S]*?"""|'''
+    + r"""'''[\s\S]*?'''|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'))|(?P<comment>#[^\r\n]*)"""
+)
+
+
+def _mask_multiline_strings(source: str) -> Tuple[str, List[str]]:
+    """
+    Mask multi-line triple-quoted string literals across the whole source
+    before splitting into lines, so line-level transpilers never corrupt
+    HTML/JS/SQL/docstrings embedded inside triple-quoted strings.
+    """
+    saved: List[str] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        s = m.group("str")
+        if s is None:
+            return m.group(0)
+        if len(s) >= 3 and s[:2].lower() == "ur" and s[2] in ('"', "'"):
+            s = "r" + s[2:]
+        if "\n" not in s and "\r" not in s:
+            return s
+        idx = len(saved)
+        saved.append(s)
+        return f'"__PY4_MLIT_{idx}__"'
+
+    return _SOURCE_STRING_OR_COMMENT_RE.sub(_repl, source), saved
+
+
+def _unmask_multiline_strings(source: str, saved: List[str]) -> str:
+    for idx, val in enumerate(saved):
+        source = source.replace(f'"__PY4_MLIT_{idx}__"', val)
+    return source
 
 
 def _mask_strings_and_comments(line: str) -> Tuple[str, List[str]]:
@@ -168,7 +185,8 @@ def transpile_py2_line(line: str) -> str:
 
 def transpile_py2_source(source: str) -> str:
     """Transpile Python 2 source code to Python 4.0 / 3.14 compatible source code."""
-    lines = source.splitlines(keepends=True)
+    masked_src, ml_saved = _mask_multiline_strings(source)
+    lines = masked_src.splitlines(keepends=True)
     out_lines: List[str] = []
     for line in lines:
         ending = ""
@@ -181,7 +199,7 @@ def transpile_py2_source(source: str) -> str:
         else:
             body = line
         out_lines.append(transpile_py2_line(body) + ending)
-    return "".join(out_lines)
+    return _unmask_multiline_strings("".join(out_lines), ml_saved)
 
 
 _orig_sorted = builtins.sorted
@@ -239,10 +257,34 @@ def install_py2_py3_builtins() -> None:
     builtins.file = open  # type: ignore[attr-defined]
     builtins.StandardError = Exception  # type: ignore[attr-defined]
     builtins.sorted = _py4_sorted  # type: ignore[assignment]
+    # CPython 3.14 compatibility shim for third-party libs (e.g. torch._dynamo)
+    if not hasattr(builtins, "sentinel"):
+        builtins.sentinel = object  # type: ignore[attr-defined]
 
 
 def install_py2_stdlib_aliases() -> None:
     """Register all Python 2 standard library modules in `sys.modules`."""
+    # 这些标准库只为建 Py2 别名表而导入(http/urllib/email 链约 50ms)。放在模块顶层时,生态模式
+    # (PYTHON4_ECOSYSTEM=1,不装别名)下每个 python4 进程也照付,所以挪到真正要装别名时再导入。
+    import _thread
+    import collections
+    import configparser
+    import hashlib
+    import html.entities
+    import html.parser
+    import http.client
+    import http.cookiejar
+    import http.cookies
+    import io
+    import pickle
+    import queue
+    import reprlib
+    import socketserver
+    import subprocess
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
     sys.modules.setdefault("__builtin__", builtins)
     sys.modules.setdefault("cPickle", pickle)
     sys.modules.setdefault("Queue", queue)
@@ -316,6 +358,28 @@ def install_py2_stdlib_aliases() -> None:
         sha_mod.sha = hashlib.sha1  # type: ignore[attr-defined]
         sys.modules["sha"] = sha_mod
 
+    # typing.io / typing.re polyfill for third-party libs that mistakenly check `sys.version_info[1] > 5`
+    # (when sys.version_info is (5, 0, 0), minor == 0 <= 5 triggers legacy Python 3.5 branches like antlr4)
+    import typing
+
+    if "typing.io" not in sys.modules:
+        tio = types.ModuleType("typing.io")
+        for _k in ("IO", "TextIO", "BinaryIO"):
+            if hasattr(typing, _k):
+                setattr(tio, _k, getattr(typing, _k))
+        typing.io = tio  # type: ignore[attr-defined]
+        sys.modules["typing.io"] = tio
+    if "typing.re" not in sys.modules:
+        tre = types.ModuleType("typing.re")
+        for _k in ("Pattern", "Match"):
+            if hasattr(typing, _k):
+                setattr(tre, _k, getattr(typing, _k))
+        typing.re = tre  # type: ignore[attr-defined]
+        sys.modules["typing.re"] = tre
+
+
+_AGISCRIPT_PKG_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
+
 
 class Py4UniversalSourceLoader(importlib.machinery.SourceFileLoader):
     """
@@ -334,6 +398,11 @@ class Py4UniversalSourceLoader(importlib.machinery.SourceFileLoader):
 
         # Fast path: if standard Python 3.14 syntax without Py4 extensions, compile directly
         needs_py4 = any(tok in text for tok in ("|>", "?.", "agent ", "tool def ", "pfor "))
+        # 运行时自己的源码(agiscript/ 包内)是纯 Python 3.14,直接编译:agi.py 里本来就有 "agent " 等字面量,
+        # 走转译会在 agiscript.agi 半初始化时重入导入它自己(AttributeError: ... 'AGIAgent')。
+        # 有 __pycache__ 时用旧 .pyc 不经过这里，所以只在全新安装时暴露。
+        if needs_py4 and os.path.abspath(str(path)).startswith(_AGISCRIPT_PKG_DIR):
+            needs_py4 = False
         if not needs_py4:
             try:
                 return compile(text, path, "exec", dont_inherit=True, optimize=_optimize)

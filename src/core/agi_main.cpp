@@ -51,17 +51,17 @@ static void protect_daemon_comm(int argc, char** argv, const std::string& prog) 
 int main(int argc, char** argv) {
     // Invoked through the legacy python4 / python4.0 links: keep the old version banner.
     const std::string prog = std::filesystem::path(argv[0]).filename().string();
-    const bool legacy = prog.rfind("python4", 0) == 0;
+    const bool legacy = prog.rfind("python4", 0) == 0 || prog.rfind("python5", 0) == 0;
     const char* name = legacy ? "Python" : "AGI Script";
     // Fast-path version flags before full runtime boot
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("%s 4.0.0\n", name);
+            std::printf("%s 5.0.0\n", name);
             return 0;
         }
         if (std::strcmp(argv[i], "-VV") == 0) {
             std::printf(
-                "%s 4.0.0 (DAXY AGI Script Native C++23/JIT, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS, Brain 1.0 Inference) [GCC %d.%d.%d]\n",
+                "%s 5.0.0 (DAXY AGI Script Native C++23/JIT, Loop-Leap, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS, Brain 1.0 Inference) [GCC %d.%d.%d]\n",
                 name,
                 __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__
             );

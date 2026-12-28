@@ -11,14 +11,25 @@ from __future__ import annotations
 
 import ast
 import ctypes
-import fcntl
 import functools
 import hashlib
 import inspect
 import os
+import shutil
 import subprocess
 import tempfile
 import textwrap
+from contextlib import contextmanager
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None  # type: ignore[assignment]
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -450,41 +461,69 @@ class _ASTToCppTranspiler(ast.NodeVisitor):
         pass
 
 
+@contextmanager
+def _file_lock(lock_path: Path):
+    with open(lock_path, "a+b") as lock_file:
+        if _fcntl is not None:
+            _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
+        elif _msvcrt is not None:
+            lock_file.seek(0)
+            _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
+        else:
+            yield
+
+
+def _build_jit_compile_cmd(cpp_path: Path, out_path: Path) -> list[str]:
+    if os.name == "nt":
+        if shutil.which("g++"):
+            return [
+                "g++", "-std=c++23", "-O3", "-march=native", "-ffast-math",
+                "-fopenmp", "-shared", "-static-libgcc", "-static-libstdc++",
+                str(cpp_path), "-o", str(out_path),
+            ]
+        if shutil.which("cl"):
+            return [
+                "cl", "/nologo", "/std:c++20", "/O2", "/openmp:experimental", "/LD",
+                str(cpp_path), f"/Fe:{out_path}",
+            ]
+        raise RuntimeError("Windows JIT requires g++ (MinGW-w64) or cl.exe (MSVC) in PATH")
+    return [
+        "g++", "-std=c++23", "-O3", "-march=native", "-ffast-math",
+        "-fopenmp", "-shared", "-fPIC", str(cpp_path), "-o", str(out_path),
+    ]
+
+
 def compile_cpp_shared(cpp_source: str, func_name: str, arg_ctypes: list[Any], ret_ctype: Any) -> Callable[..., Any]:
-    """Compile C++23 source string to a cached .so library with multi-process flock protection and bind via ctypes."""
+    """Compile C++23 source string to a cached shared library (.so/.dll) with cross-platform file lock."""
+    if os.name == "nt" and "__declspec(dllexport)" not in cpp_source:
+        cpp_source = cpp_source.replace('extern "C" ', 'extern "C" __declspec(dllexport) ')
+    ext = ".dll" if os.name == "nt" else ".so"
     digest = hashlib.sha256(cpp_source.encode("utf-8")).hexdigest()[:24]
-    so_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}.so"
+    so_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}{ext}"
     lock_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}.lock"
 
     if not so_path.exists():
-        with open(lock_path, "w", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                if not so_path.exists():
-                    cpp_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}.cpp"
-                    tmp_so = CACHE_DIR / f"agi_jit_{func_name}_{digest}.{os.getpid()}.so"
-                    cpp_path.write_text(cpp_source, encoding="utf-8")
-                    cmd = [
-                        "g++",
-                        "-std=c++23",
-                        "-O3",
-                        "-march=native",
-                        "-ffast-math",
-                        "-fopenmp",
-                        "-shared",
-                        "-fPIC",
-                        str(cpp_path),
-                        "-o",
-                        str(tmp_so),
-                    ]
-                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                    if proc.returncode != 0:
-                        raise RuntimeError(
-                            f"AGI Script C++23 JIT compilation failed:\n{proc.stderr}\nSource:\n{cpp_source}"
-                        )
-                    os.replace(tmp_so, so_path)
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        with _file_lock(lock_path):
+            if not so_path.exists():
+                cpp_path = CACHE_DIR / f"agi_jit_{func_name}_{digest}.cpp"
+                tmp_so = CACHE_DIR / f"agi_jit_{func_name}_{digest}.{os.getpid()}{ext}"
+                cpp_path.write_text(cpp_source, encoding="utf-8")
+                cmd = _build_jit_compile_cmd(cpp_path, tmp_so)
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"AGI Script C++23 JIT compilation failed:\n{proc.stderr}\nSource:\n{cpp_source}"
+                    )
+                os.replace(tmp_so, so_path)
 
     key = str(so_path)
     lib = _LOADED_LIBS.get(key)

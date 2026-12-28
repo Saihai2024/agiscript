@@ -8,35 +8,39 @@ Supports:
 - `python4 -m <module> [args...]`
 - `python4 --compile-binary <script.py> -o <output_binary>`
 - `python4 <script.py | script.py2 | script.py4 | script.agi> [args...]`
+- `agi --qleap <script | -c code>` (rewrite reducible range loops into closed form / O(log n))
 - `python4` interactive REPL with Python 2/3/4 + AGI Script support
 """
 
 from __future__ import annotations
 
 import builtins
-import code
 import os
-import runpy
 import sys
-from pathlib import Path
 from typing import List, Optional
 
 import agiscript as py4
 
 
-class Py4InteractiveConsole(code.InteractiveConsole):
-    """Interactive REPL supporting Python 2, Python 3, Python 4.0, and AGI Script syntax."""
+def _run_repl(banner: str) -> None:
+    import code
 
-    def runsource(self, source: str, filename: str = "<input>", symbol: str = "single") -> bool:
-        transpiled = py4.transpile_universal_source(source)
-        return super().runsource(transpiled, filename=filename, symbol=symbol)
+    class Py4InteractiveConsole(code.InteractiveConsole):
+        """Interactive REPL supporting Python 2, Python 3, Python 4.0, and AGI Script syntax."""
+
+        def runsource(self, source: str, filename: str = "<input>", symbol: str = "single") -> bool:
+            transpiled = py4.transpile_universal_source(source)
+            return super().runsource(transpiled, filename=filename, symbol=symbol)
+
+    console = Py4InteractiveConsole(locals={"__name__": "__main__", "py4": py4, "agi": py4})
+    console.interact(banner=banner, exitmsg="")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     py4.bootstrap_python4()
     args = list(sys.argv[1:] if argv is None else argv)
 
-    legacy = os.path.basename(sys.argv[0] if sys.argv else "").startswith("python4")
+    legacy = os.path.basename(sys.argv[0] if sys.argv else "").startswith(("python4", "python5"))
     brand = "Python" if legacy else "AGI Script"
     if not args:
         if not sys.stdin.isatty():
@@ -57,15 +61,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Features: Native C++23/OpenMP JIT (@jit), Free-Threading MultiCore (nogil),\n"
             "          Universal Py2/Py3 Compatibility, Custom TLS/JA3/JA4 (py4.tls), AGI Script (.agi)"
         )
-        console = Py4InteractiveConsole(locals={"__name__": "__main__", "py4": py4, "agi": py4})
-        console.interact(banner=banner, exitmsg="")
+        _run_repl(banner)
         return 0
 
     idx = 0
     while idx < len(args):
         arg = args[idx]
         if arg in ("-V", "--version"):
-            print(f"{brand} 4.0.0")
+            print(f"{brand} {py4.__version__}")
             return 0
         if arg == "-VV":
             print(f"{brand} {sys.version}")
@@ -73,7 +76,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if arg in ("-B", "-u", "-E", "-s", "-S", "-O", "-OO", "-I"):
             idx += 1
             continue
+        if arg == "--qleap":
+            os.environ["AGI_QLEAP"] = "1"
+            idx += 1
+            continue
         if arg == "--compile-binary":
+            from pathlib import Path
+
             if idx + 1 >= len(args):
                 sys.stderr.write("agi: --compile-binary requires a script path\n")
                 return 2
@@ -100,6 +109,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             py4.exec_universal_source(code_str, "<string>", main_dict, main_dict)
             return 0
         if arg == "-m":
+            import runpy
+
             if idx + 1 >= len(args):
                 sys.stderr.write("Argument expected for the -m option\n")
                 return 2
@@ -143,6 +154,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         main_dict["__name__"] = "__main__"
         main_dict["__file__"] = script_file
         main_dict["__package__"] = None
+        main_dict["__spec__"] = None
         main_dict["__builtins__"] = builtins
         py4.exec_universal_source(src, script_file, main_dict, main_dict)
         return 0

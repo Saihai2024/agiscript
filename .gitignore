@@ -2,9 +2,13 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.dll
+*.lib
+*.exp
 bin/agi
 bin/python4
 bin/python4.0
+bin/python5
 build/
 dist/
 *.egg-info/

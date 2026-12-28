@@ -176,7 +176,7 @@ static PyObject* py4_install_version_identity(PyObject* Py_UNUSED(self), PyObjec
     char ver_buf[256];
     std::snprintf(
         ver_buf, sizeof(ver_buf),
-        "%d.%d.%d (DAXY Python 4.0 Native C++23/JIT, Free-Threading MultiCore, Universal Py2/Py3, Custom-TLS) [GCC %d.%d.%d]",
+        "%d.%d.%d (DAXY AGI Script 5.0 Native C++23/JIT; Loop-Leap & Graph-Quantum; Free-Threading MultiCore; Universal Py2/Py3; Custom-TLS) [GCC %d.%d.%d]",
         major, minor, micro, __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__
     );
     PyObject* ver_str = PyUnicode_FromString(ver_buf);
@@ -671,7 +671,7 @@ static PyObject* py4_get_proc_comm(PyObject* Py_UNUSED(self), PyObject* Py_UNUSE
 
 static PyMethodDef py4_native_methods[] = {
     {"enable_builtin_py2_methods", py4_enable_builtin_py2_methods, METH_NOARGS, "Inject Py2 methods into dict, str, bytes at C level"},
-    {"install_version_identity", py4_install_version_identity, METH_VARARGS, "Override sys.version_info and sys.version to Python 4.0.0"},
+    {"install_version_identity", py4_install_version_identity, METH_VARARGS, "Override sys.version_info and sys.version to AGI Script 5.0.0"},
     {"prime_count_cpp", py4_prime_count_cpp, METH_VARARGS, "Multi-core C++23 OpenMP prime count without GIL"},
     {"prime_sieve_cpp", py4_prime_sieve_cpp, METH_VARARGS, "C++23 sieve of Eratosthenes without GIL"},
     {"mandelbrot_cpp", py4_mandelbrot_cpp, METH_VARARGS, "Multi-core C++23 Mandelbrot computation without GIL"},

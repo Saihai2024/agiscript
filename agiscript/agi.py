@@ -23,7 +23,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from agiscript.compat import _mask_strings_and_comments, _unmask_strings_and_comments
+from agiscript.compat import (
+    _mask_multiline_strings,
+    _mask_strings_and_comments,
+    _unmask_multiline_strings,
+    _unmask_strings_and_comments,
+)
 
 
 def nullsafe_get(obj: Any, attr_or_key: str) -> Any:
@@ -267,13 +272,14 @@ def transpile_agi_line(line: str) -> str:
 
 
 def transpile_agi_source(source: str) -> str:
-    lines = source.splitlines(keepends=True)
+    masked_src, ml_saved = _mask_multiline_strings(source)
+    lines = masked_src.splitlines(keepends=True)
     out: List[str] = []
     for line in lines:
         ending = "\n" if line.endswith("\n") else ""
         body = line.rstrip("\r\n")
         out.append(transpile_agi_line(body) + ending)
-    return "".join(out)
+    return _unmask_multiline_strings("".join(out), ml_saved)
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:

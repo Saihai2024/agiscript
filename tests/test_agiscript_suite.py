@@ -28,15 +28,15 @@ def _top_level_cpu_work(n: int) -> int:
 
 class TestPython4Suite(unittest.TestCase):
     def test_01_version_identity(self) -> None:
-        """Verify Python 4.0.0 version identity across sys and platform."""
-        self.assertEqual(sys.version_info.major, 4)
+        """Verify 5.0.0 version identity across sys and platform."""
+        self.assertEqual(sys.version_info.major, 5)
         self.assertEqual(sys.version_info.minor, 0)
         self.assertEqual(sys.version_info.micro, 0)
-        self.assertEqual(tuple(sys.version_info[:3]), (4, 0, 0))
-        self.assertTrue(sys.version.startswith("4.0.0"))
-        self.assertEqual(sys.hexversion, 0x040000F0)
-        self.assertEqual(platform.python_version(), "4.0.0")
-        self.assertEqual(platform.python_version_tuple(), ("4", "0", "0"))
+        self.assertEqual(tuple(sys.version_info[:3]), (5, 0, 0))
+        self.assertTrue(sys.version.startswith("5.0.0"))
+        self.assertEqual(sys.hexversion, 0x050000F0)
+        self.assertEqual(platform.python_version(), "5.0.0")
+        self.assertEqual(platform.python_version_tuple(), ("5", "0", "0"))
 
     def test_02_cpp23_jit_and_native_kernels(self) -> None:
         """Verify @py4.jit AST-to-C++23 compiler and _py4_native C++23 OpenMP kernels."""
@@ -337,7 +337,7 @@ exact_val = 0.1d + 0.2d
             built = py4.compile_binary(src_file, bin_file)
             self.assertTrue(built.exists())
             out = subprocess.check_output([str(built)], text=True).strip()
-            self.assertEqual(out, "Compiled binary running on Python 4 |> 60")
+            self.assertEqual(out, "Compiled binary running on Python 5 |> 60")
 
     def test_10_brain1_primitive(self) -> None:
         """Verify agiscript.brain1 load/forward/decide over a bundle, native kernel == numpy reference."""
@@ -481,6 +481,18 @@ exact_val = 0.1d + 0.2d
             text=True,
         ).strip()
         self.assertEqual(out, '- {"prompt":"hello"} 15')
+
+    def test_15_multiline_string_preservation(self) -> None:
+        """Verify multi-line triple-quoted strings (HTML/JS backticks, ?., 20d, 023) are never corrupted."""
+        raw_js = (
+            '  document.querySelectorAll(`.sub-panel[data-group="${group}"]`);\n'
+            "  const x = obj?.prop || '20d 2D 007x023 <> 123L';\n"
+            "  // agent Demo:\n"
+        )
+        src = f'HTML = r"""\n{raw_js}"""\nres = 10 |> (lambda v: v * 2)\n'
+        globs = py4.exec_universal_source(src, "<multiline_js_test>")
+        self.assertEqual(globs["res"], 20)
+        self.assertEqual(globs["HTML"].strip(), raw_js.strip())
 
 
 if __name__ == "__main__":
